@@ -70,6 +70,22 @@ final class IntegrationDiagnostics
             self::api_context($url) + array('http_status' => $status, 'attempt' => $attempt), 'info', false);
     }
 
+    public static function record_incomplete_variations($received, $expected)
+    {
+        self::report('api_variations_incomplete', sprintf(
+            'МойСклад: получено %d из %d вариаций. Скрытие пропущено из-за неполного обхода.',
+            $received, $expected
+        ), array('api_resource' => 'entity/variant'), 'warning', false);
+    }
+
+    public static function record_variations_hiding_threshold($stale, $total, $limit)
+    {
+        self::report('api_variations_hiding_threshold', sprintf(
+            'МойСклад: скрытие вариаций отменено. Устарело %d из %d, допустимо до %d.',
+            $stale, $total, $limit
+        ), array('api_resource' => 'entity/variant'));
+    }
+
     private static function api_context($url)
     {
         $context = array();
@@ -105,6 +121,11 @@ final class IntegrationDiagnostics
         } elseif ('http_response' === $phase && !empty($context['slow'])) {
             self::report('webhook_response_slow', 'МойСклад: превышено допустимое PHP-время ответа на вебхук.', $context, 'warning');
         }
+    }
+
+    public static function current_action_id()
+    {
+        return self::$current_action_id;
     }
 
     public static function track_action($action_id)

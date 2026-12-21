@@ -132,7 +132,7 @@ function get_api_url($path)
 	return $url = 'https://api.moysklad.ru/api/remap/1.2/'.$path;
 }
 
-function request($path = '', $data = array(), $type = 'GET')
+function request($path = '', $data = array(), $type = 'GET', $require_http_ok = false)
 {
 	$url = MoySkladApiUrl::normalize($path);
 	if (false === $url) {
@@ -212,6 +212,10 @@ function request($path = '', $data = array(), $type = 'GET')
 				$response
 			);
 		}
+	}
+
+	if ($require_http_ok && 200 !== (int) wp_remote_retrieve_response_code($request)) {
+		return false;
 	}
 
 	return $response;

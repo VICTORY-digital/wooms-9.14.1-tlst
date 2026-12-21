@@ -2,156 +2,107 @@
 
 namespace WooMS;
 
-if ( ! defined( 'ABSPATH' ) ) {
-  exit; // Exit if accessed directly
-}
+defined( 'ABSPATH' ) || exit;
 
-/**
- * Hide old variations
- */
 class VariationsHider {
 
-  /**
-   * The init
-   */
-  public static function init() {
-    add_action( 'wooms_cron_variations_hiding', array( __CLASS__, 'walker' ) );
+	private const HOOK = 'wooms_cron_variations_hiding';
+	private const PAUSE = 'wooms_variations_hiding_pause';
 
-    add_action('wooms_wakler_variations_finish', array(__CLASS__, 'reset_after_finish_parent_walker'));
+	public static function init() {
+		add_action( self::HOOK, [ __CLASS__, 'walker' ] );
+		add_action( 'wooms_wakler_variations_finish', [ __CLASS__, 'reset_after_finish_parent_walker' ] );
+		add_action( 'init', [ __CLASS__, 'add_schedule_hook' ] );
+	}
 
-    add_action( 'init', array( __CLASS__, 'add_schedule_hook' ) );
+	public static function get_session() {
+		return Products\get_session_id() ?: false;
+	}
 
-  }
+	private static function completed_run() {
+		if ( ! ProductVariable::is_enable() || ! self::get_session() || get_transient( self::PAUSE )
+			|| get_transient( 'wooms_start_timestamp' ) || get_transient( 'wooms_variant_start_timestamp' ) ) {
+			return false;
+		}
 
-  /**
-   * Add schedule hook
-   */
-  public static function add_schedule_hook()
-  {
-    if ( empty( get_option( 'woomss_variations_sync_enabled' ) ) ) {
-      return;
-    }
+		$run = get_option( 'wooms_variations_completed' );
+		return ProductVariable::is_current_run( $run ) ? $run : false;
+	}
 
-    //Если стоит пауза, то ничего не делаем
-    if( ! empty(get_transient('wooms_variations_hiding_pause'))){
-      return;
-    }
+	public static function add_schedule_hook() {
+		if ( self::completed_run() && ! as_has_scheduled_action( self::HOOK ) ) {
+			as_schedule_single_action( time() + 60, self::HOOK, [], 'WooMS', true );
+		}
+	}
 
-    //Если работает синк товаров, то блокируем работу
-    if( ! empty(get_transient('wooms_start_timestamp'))){
-      return;
-    }
+	public static function reset_after_finish_parent_walker() {
+		delete_transient( self::PAUSE );
+	}
 
-    //Если работает синк вариаций, то блокируем работу
-    if( ! empty(get_transient('wooms_variant_start_timestamp'))){
-      return;
-    }
+	public static function walker() {
+		$run = self::completed_run();
+		if ( ! $run ) {
+			return;
+		}
 
-    if (!as_next_scheduled_action('wooms_cron_variations_hiding')) {
-      // Adding schedule hook
-      as_schedule_single_action(
-        time() + 60,
-        'wooms_cron_variations_hiding',
-        [],
-        'WooMS'
-      );
-    }
-    
-  }
+		$args = [
+			'post_type'   => 'product_variation',
+			'post_status' => 'publish',
+			'numberposts' => -1,
+			'fields'      => 'ids',
+			'orderby'     => 'none',
+			'meta_query'  => [
+				[ 'key' => 'wooms_id', 'compare' => 'EXISTS' ],
+			],
+		];
+		$total = count( get_posts( $args ) );
+		$limit = max( 5, intdiv( $total, 5 ) );
+		$args['meta_query'][] = [
+			'key'     => 'wooms_session_id',
+			'value'   => $run['session_id'],
+			'compare' => '!=',
+		];
+		$stale = get_posts( $args );
 
-  
-  /**
-   * reset_after_finish_parent_walker
-   */
-  public static function reset_after_finish_parent_walker(){
-    delete_transient('wooms_variations_hiding_pause');
-  }
+		// Check the entire selection before the first stock change.
+		if ( count( $stale ) > $limit ) {
+			IntegrationDiagnostics::record_variations_hiding_threshold( count( $stale ), $total, $limit );
+			set_transient( self::PAUSE, 1, HOUR_IN_SECONDS );
+			return;
+		}
 
-  /**
-   * Walker
-   */
-  public static function walker() {
+		$changed = 0;
+		foreach ( $stale as $id ) {
+			$variation = wc_get_product( $id );
+			if ( ! $variation instanceof \WC_Product_Variation ) {
+				continue;
+			}
 
-    if ( empty( get_option( 'woomss_variations_sync_enabled' ) ) ) {
-      return;
-    }
+			if ( $variation->get_manage_stock( 'edit' ) ) {
+				if ( 0 === $variation->get_stock_quantity( 'edit' ) ) {
+					continue;
+				}
+				$variation->set_stock_quantity( 0 );
+			} else {
+				if ( 'outofstock' === $variation->get_stock_status( 'edit' ) ) {
+					continue;
+				}
+				$variation->set_stock_status( 'outofstock' );
+			}
+			if ( ! ProductVariable::is_current_run( $run ) ) {
+				return;
+			}
+			$variation->save();
+			$changed++;
+			do_action( 'wooms_logger', __CLASS__, sprintf( 'Скрытие вариации: %d', $id ) );
+		}
 
-    //Если стоит пауза, то ничего не делаем
-    if( ! empty(get_transient('wooms_variations_hiding_pause'))){
-      return;
-    }
-
-    //Если работает синк товаров, то блокируем работу
-    if( ! empty(get_transient('wooms_start_timestamp'))){
-      return;
-    }
-
-    //Если работает синк вариаций, то блокируем работу
-    if( ! empty(get_transient('wooms_variant_start_timestamp'))){
-      return;
-    }
-
-    if ( ! $offset = get_transient( 'wooms_offset_hide_variations' ) ) {
-      $offset = 0;
-      set_transient( 'wooms_offset_hide_variations', $offset );
-      do_action('wooms_logger', __CLASS__, sprintf('Старт скрытия вариаций: %s', date("Y-m-d H:i:s")) );
-
-    }
-
-    $args = array(
-      'post_type'   => 'product_variation',
-//      'post_parent' => $product_parent,
-      'numberposts' => 20,
-      'fields'      => 'ids',
-      'offset'      => $offset,
-      'meta_query'  => array(
-        array(
-          'key'     => 'wooms_session_id',
-          'value'   => self::get_session(),
-          'compare' => '!=',
-        ),
-        array(
-          'key'     => 'wooms_id',
-          'compare' => 'EXISTS',
-        ),
-      ),
-    );
-
-    $variations = get_posts( $args );
-
-    $i = 0;
-
-    foreach ( $variations as $variations_id ) {
-      $variation = wc_get_product( $variations_id );
-      $variation->set_stock_status( 'outofstock' );
-      $variation->save();
-      $i ++;
-      do_action('wooms_logger', __CLASS__, sprintf('Скрытие вариации: %s', $variations_id) );
-
-    }
-
-    set_transient( 'wooms_offset_hide_variations', $offset + $i );
-
-    if ( empty( $product_parent ) ) {
-      delete_transient( 'wooms_offset_hide_variations' );
-      set_transient('wooms_variations_hiding_pause', 1, HOUR_IN_SECONDS);
-
-      do_action('wooms_logger', __CLASS__, sprintf('Скрытие вариаций завершено: %s', date("Y-m-d H:i:s")) );
-
-    }
-  }
-
-  /**
-   * Method for getting the value of an option
-   */
-  public static function get_session() {
-    $session_id = get_option( 'wooms_session_id' );
-    if ( empty( $session_id ) ) {
-      return false;
-    }
-
-    return $session_id;
-  }
+		set_transient( self::PAUSE, 1, HOUR_IN_SECONDS );
+		do_action( 'wooms_logger', __CLASS__, sprintf(
+			'Скрытие вариаций завершено. Сессия %s, устарело %d из %d, изменено %d.',
+			$run['session_id'], count( $stale ), $total, $changed
+		) );
+	}
 }
 
 VariationsHider::init();

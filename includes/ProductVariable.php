@@ -26,7 +26,10 @@ class ProductVariable {
 	 */
 	public static $walker_hook_name = 'wooms_variables_walker_batch';
 
+	private static $pending_batches = [];
+
 	public static function init() {
+		add_action( 'action_scheduler_completed_action', [ __CLASS__, 'confirm_batch' ] );
 
 		add_action( 'wooms_variables_walker_batch', [__CLASS__, 'walker'] );
 
@@ -47,15 +50,53 @@ class ProductVariable {
 	}
 
 
+	// A manual restart can reuse the same product session. Bind even the first AS job
+	// to this run so a late callback cannot undo a stop or authorize a newer session.
+	private static function schedule_start( $timestamp ) {
+		$run = [
+			'session_id' => self::get_session_id(),
+			'run_id'     => wp_generate_uuid4(),
+		];
+		update_option( 'wooms_variations_run_id', $run['run_id'], true );
+		delete_option( 'wooms_variations_completed' );
+		as_schedule_single_action( $timestamp, self::$walker_hook_name, [ [ 'run' => $run ] ], 'WooMS' );
+	}
+
+	public static function is_current_run( $run ) {
+		return ! empty( $run['run_id'] ) && $run['run_id'] === get_option( 'wooms_variations_run_id' )
+			&& $run['session_id'] === self::get_session_id();
+	}
+
+	// AS can fail after walker() returns. Advance the chain only after mark_complete().
+	public static function confirm_batch( $action_id ) {
+		if ( ! isset( self::$pending_batches[ $action_id ] ) ) {
+			return;
+		}
+
+		$batch = self::$pending_batches[ $action_id ];
+		unset( self::$pending_batches[ $action_id ] );
+		if ( ! self::is_current_run( $batch['run'] ) ) {
+			return;
+		}
+
+		if ( isset( $batch['next'] ) ) {
+			as_schedule_single_action( time(), self::$walker_hook_name, [ $batch['next'] ], 'WooMS' );
+		} elseif ( ! empty( $batch['run']['session_id'] ) ) {
+			update_option( 'wooms_variations_completed', $batch['run'], true );
+		}
+	}
+
 	/**
 	 * Walker for data variant product from MoySklad
 	 */
 	public static function walker( $state = [] ) {
 
-		//reset state if new session
-		if ( empty( $state ) ) {
+		if ( isset( $state['run'] ) && ! self::is_current_run( $state['run'] ) ) {
+			return false;
+		}
 
-			$state = [
+		if ( empty( $state['query_arg'] ) ) {
+			$state += [
 				'timestamp' => date( "YmdHis" ),
 				'end_timestamp' => 0,
 				'count' => 0,
@@ -64,8 +105,6 @@ class ProductVariable {
 					'limit' => apply_filters( 'wooms_variant_iteration_size', 30 ),
 				]
 			];
-
-
 		}
 
 		/**
@@ -94,17 +133,23 @@ class ProductVariable {
 				$state
 			);
 
-			$data = request( $url );
-
-			//Check for errors and send message to UI
-			if ( isset( $data['errors'][0]["error"] ) ) {
-				throw new \Exception( $data['errors'][0]["error"] );
+			$data = request( $url, [], 'GET', true );
+			if ( ! empty( $data['errors'] ) || ! is_array( $data['rows'] ?? null ) ) {
+				throw new \RuntimeException( $data['errors'][0]['error'] ?? 'Invalid MoySklad variation list response.' );
 			}
 
-			//If no rows, that send 'end' and stop walker
-			if ( isset( $data['rows'] ) && empty( $data['rows'] ) ) {
-
+			$action_id = IntegrationDiagnostics::current_action_id();
+			$state['expected'] = max( $state['expected'] ?? 0, (int) ( $data['meta']['size'] ?? 0 ) );
+			if ( empty( $data['rows'] ) ) {
 				self::walker_finish();
+				if ( $state['expected'] > $state['query_arg']['offset'] ) {
+					IntegrationDiagnostics::record_incomplete_variations( $state['query_arg']['offset'], $state['expected'] );
+					return true;
+				}
+				// Pagination advances over every row, including any that failed to import.
+				if ( $action_id && isset( $state['run'] ) && $state['count'] === $state['query_arg']['offset'] ) {
+					self::$pending_batches[ $action_id ] = [ 'run' => $state['run'] ];
+				}
 				return true;
 			}
 
@@ -116,7 +161,12 @@ class ProductVariable {
 
 			do_action( 'wooms_variations_batch_end' );
 
-			as_schedule_single_action( time(), self::$walker_hook_name, [ $state ], 'WooMS' );
+			if ( $action_id && isset( $state['run'] ) ) {
+				self::$pending_batches[ $action_id ] = [ 'run' => $state['run'], 'next' => $state ];
+			} else {
+				// Pre-upgrade jobs can finish importing, but cannot authorize hiding.
+				as_schedule_single_action( time(), self::$walker_hook_name, [ $state ], 'WooMS' );
+			}
 
 			return true;
 		} catch (\Exception $e) {
@@ -135,13 +185,15 @@ class ProductVariable {
 		foreach ( $rows as $key => $row ) {
 
 			try {
-				if ( $row["meta"]["type"] != 'variant' ) {
+				if ( ( $row['meta']['type'] ?? null ) !== 'variant' || empty( $row['id'] ) ) {
 					continue;
 				}
 
-				$i++;
-
-				self::update_variation( $row );
+				// Missing parents are normal outside the local catalog. Never count a
+				// linked variation as imported if we could not update it.
+				if ( self::update_variation( $row ) || ! Helper::get_product_id_by_uuid( $row['id'] ) ) {
+					$i++;
+				}
 
 			} catch (\Exception $e) {
 				Helper::log_error( $e->getMessage(), __CLASS__  );
@@ -157,6 +209,7 @@ class ProductVariable {
 	 * If started main walker - set wait
 	 */
 	public static function set_wait() {
+		delete_option( 'wooms_variations_run_id' );
 		as_unschedule_all_actions( self::$walker_hook_name );
 
 	}
@@ -167,7 +220,7 @@ class ProductVariable {
 	 * And restart schedules for sync variations
 	 */
 	public static function reset_after_main_walker_finish() {
-		as_schedule_single_action( time(), self::$walker_hook_name, [], 'WooMS' );
+		self::schedule_start( time() );
 	}
 
 
@@ -531,7 +584,7 @@ class ProductVariable {
 	 * Start import manually
 	 */
 	public static function start_manually() {
-		as_schedule_single_action( time() + 5, self::$walker_hook_name, [], 'WooMS' );
+		self::schedule_start( time() + 5 );
 		wp_redirect( admin_url( 'admin.php?page=moysklad' ) );
 	}
 
@@ -557,8 +610,7 @@ class ProductVariable {
 	 * Stop import manually
 	 */
 	public static function stop_manually() {
-		as_unschedule_all_actions( self::$walker_hook_name );
-
+		self::set_wait();
 		self::walker_finish();
 
 		wp_redirect( admin_url( 'admin.php?page=moysklad' ) );
