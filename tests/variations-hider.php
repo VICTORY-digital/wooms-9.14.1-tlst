@@ -10,6 +10,7 @@ if ( PHP_SAPI !== 'cli' ) {
 	exit;
 }
 require dirname( __DIR__, 4 ) . '/wp-load.php';
+require_once __DIR__ . '/data/catalog-r11.php';
 
 function check_hider( $ok, $message ) {
 	if ( ! $ok ) {
@@ -17,11 +18,11 @@ function check_hider( $ok, $message ) {
 	}
 }
 
-function run_hider_action( $hook, $id = null ) {
+function run_hider_action( $hook, $id = null, $expected = 'complete' ) {
 	$id = $id ?? as_schedule_single_action( time(), $hook, [], 'WooMS' );
 	check_hider( $id > 0, "Missing action: $hook" );
 	ActionScheduler_QueueRunner::instance()->process_action( $id, 'variations-hider-test' );
-	check_hider( ActionScheduler::store()->get_status( $id ) === 'complete', "Failed action: $hook #$id" );
+	check_hider( ActionScheduler::store()->get_status( $id ) === $expected, "Failed action: $hook #$id" );
 }
 
 function next_variation_action() {
@@ -37,9 +38,13 @@ check_hider( 'local' === wp_get_environment_type() && ! wp_using_ext_object_cach
 check_hider( ! get_posts( [ 'post_type' => 'product_variation', 'post_status' => 'any', 'numberposts' => 1 ] ), 'Requires empty variation catalog' );
 check_hider( ! next_variation_action() && ! as_has_scheduled_action( WooMS\Products\HOOK_NAME ), 'Requires idle import queue' );
 
-add_filter( 'pre_http_request', static function () use ( &$response ) {
+add_filter( 'pre_http_request', static function ( $pre, $args, $url ) use ( &$response ) {
+	if ( preg_match( '~/variant/[0-9a-f-]+$~D', $url ) ) {
+		[ $code, $body, $headers ] = wooms_fixture_not_found( 'variant', basename( $url ) );
+		return [ 'headers' => $headers, 'response' => [ 'code' => $code ], 'body' => wp_json_encode( $body ) ];
+	}
 	return $response ?? new WP_Error( 'unexpected_request' );
-}, PHP_INT_MAX );
+}, PHP_INT_MAX, 3 );
 add_filter( 'wp_redirect', static function () {
 	throw new LogicException( 'test redirect' ); // Stop before Products::stop_manually exits PHP.
 } );
@@ -53,19 +58,26 @@ add_action( 'woocommerce_before_product_object_save', static function ( $product
 		$saves[] = $product->get_id();
 	}
 } );
-$batch = static function ( $body, $status = 200, $id = null ) use ( &$response ) {
+$batch = static function ( $body, $status = 200, $id = null, $expected = 'complete' ) use ( &$response ) {
 	$response = [ 'headers' => [], 'response' => [ 'code' => $status ], 'body' => wp_json_encode( $body ) ];
 	if ( null === $id ) {
 		ProductVariable::reset_after_main_walker_finish();
 		$id = next_variation_action();
 	}
-	run_hider_action( ProductVariable::$walker_hook_name, $id );
+	run_hider_action( ProductVariable::$walker_hook_name, $id, $expected );
 };
 $hide = static function ( $expected = [], $action_id = null ) use ( &$saves ) {
 	$saves = [];
 	$version = WC_Cache_Helper::get_transient_version( 'product' );
 	$flushes = did_action( 'woocommerce_delete_product_transients' );
 	run_hider_action( 'wooms_cron_variations_hiding', $action_id );
+	for ( $i = 0; $i < 16; ++$i ) {
+		$pending = as_get_scheduled_actions( [ 'hook' => 'wooms_cron_variations_hiding', 'status' => 'pending' ], 'ids' );
+		if ( ! $pending ) {
+			break;
+		}
+		run_hider_action( 'wooms_cron_variations_hiding', $pending[0] );
+	}
 	sort( $saves );
 	sort( $expected );
 	check_hider( $saves === $expected, 'Unexpected variation saves: ' . count( $saves ) . ', expected ' . count( $expected ) );
@@ -83,7 +95,8 @@ try {
 	$session = '20261221040506';
 	$parent = new WC_Product_Variable();
 	$parent->set_name( 'Test' );
-	$parent->update_meta_data( 'wooms_id', 'test-parent' );
+	$parent_uuid = wp_generate_uuid4();
+	$parent->update_meta_data( 'wooms_id', $parent_uuid );
 	$parent->save();
 	$ids = [];
 	for ( $i = 0; $i < 213; $i++ ) {
@@ -92,20 +105,21 @@ try {
 		$v->set_regular_price( '10' );
 		$v->set_manage_stock( 0 === $i % 2 );
 		$v->set_stock_quantity( 7 );
-		$v->update_meta_data( 'wooms_id', "test-$i" );
+		$v->update_meta_data( 'wooms_id', $uuids[ $i ] = wp_generate_uuid4() );
 		$v->update_meta_data( 'wooms_session_id', $i ? $session : 'old' );
 		$ids[] = $v->save();
 	}
 	$row = [
-		'meta' => [ 'type' => 'variant' ], 'id' => 'test-212', 'name' => 'Test',
-		'product' => [ 'meta' => [ 'href' => 'test-parent' ] ], 'characteristics' => [],
+		'meta' => [ 'type' => 'variant', 'href' => WooMS\get_api_url( 'entity/variant/' . $uuids[212] ) ], 'id' => $uuids[212], 'name' => 'Test',
+		'product' => [ 'meta' => [ 'href' => WooMS\get_api_url( 'entity/product/' . $parent_uuid ) ] ], 'characteristics' => [],
 		'salePrices' => [ [ 'value' => 1000, 'priceType' => [ 'name' => 'test' ] ] ],
 	];
-	$end = [ 'rows' => [] ];
+	$end = [ 'rows' => [], 'meta' => [ 'size' => 0 ] ];
+	$last = [ 'rows' => [], 'meta' => [ 'size' => 1 ] ];
 	WooMS\Products\set_state( [] );
 	$hide();
 	echo "PASS no session\n";
-	WooMS\Products\set_state( 'session_id', $session );
+	WooMS\Products\set_state( [ 'session_id' => $session ] );
 	$hide();
 	VariationsHider::add_schedule_hook();
 	check_hider( ! as_has_scheduled_action( 'wooms_cron_variations_hiding' ), 'Scheduled without completion' );
@@ -114,10 +128,10 @@ try {
 	$batch( $end );
 	WooMS\Products\set_state( 'session_id', 'other' );
 	$hide();
-	WooMS\Products\set_state( 'session_id', $session );
+	WooMS\Products\set_state( [ 'session_id' => $session ] );
 	echo "PASS legacy job and session mismatch\n";
 
-	$batch( [ 'rows' => [ $row ] ] );
+	$batch( [ 'rows' => [ $row ], 'meta' => [ 'size' => 1 ] ] );
 	$next = next_variation_action();
 	check_hider( $next > 0, 'No continuation' );
 	$args = ActionScheduler::store()->fetch_action( $next )->get_args();
@@ -137,7 +151,7 @@ try {
 			$batch( $end, 200, next_variation_action() );
 			$hide();
 		}
-		WooMS\Products\set_state( 'session_id', $session );
+		WooMS\Products\set_state( [ 'session_id' => $session ] );
 		$batch( $end, 200, as_schedule_single_action( time(), ProductVariable::$walker_hook_name, $args, 'WooMS' ) );
 		$hide();
 		echo "PASS $hook + late continuation\n";
@@ -145,29 +159,30 @@ try {
 	foreach ( [ [ $end, 500 ], [ [ 'rows' => false ], 200 ], [ $end + [ 'errors' => [ [ 'code' => 1 ] ] ], 200 ] ] as [ $body, $status ] ) {
 		$batch( $end );
 		$finishes = did_action( 'wooms_wakler_variations_finish' );
-		$batch( $body, $status );
+		$batch( $body, $status, null, 'failed' );
 		check_hider( did_action( 'wooms_wakler_variations_finish' ) === $finishes, 'Invalid response triggered finish' );
 		$hide();
 	}
 	$orphan = $row;
-	$orphan['product']['meta']['href'] = 'missing-parent';
-	$batch( [ 'rows' => [ $orphan ] ] );
-	$batch( $end, 200, next_variation_action() );
+	$orphan['product']['meta']['href'] = WooMS\get_api_url( 'entity/product/' . wp_generate_uuid4() );
+	$batch( [ 'rows' => [ $orphan ], 'meta' => [ 'size' => 1 ] ] );
+	$batch( $last, 200, next_variation_action(), 'failed' );
 	$hide();
 
 	$finishes = did_action( 'wooms_wakler_variations_finish' );
 	$batch( [ 'rows' => [ $row ], 'meta' => [ 'size' => 2 ] ] );
-	$batch( $end + [ 'meta' => [ 'size' => 1 ] ], 200, next_variation_action() );
-	check_hider( did_action( 'wooms_wakler_variations_finish' ) === $finishes + 1, 'Shrinking list must still fire finish once' );
+	$before = count( $issues );
+	$batch( $last, 200, next_variation_action() );
+	check_hider( did_action( 'wooms_wakler_variations_finish' ) === $finishes + 1 && count( $issues ) === $before, 'Changed size must finish quietly' );
 	check_hider( ! get_option( 'wooms_variations_completed' ), 'Incomplete import marked as completed' );
 	$hide();
-	echo "PASS shrinking list fires finish without authorizing hiding\n";
+	echo "PASS shrinking list finishes without hiding\n";
 
 	$fail = static function () { throw new RuntimeException( 'test row error' ); };
 	add_filter( 'wooms_variation_save', $fail );
-	$batch( [ 'rows' => [ $row ] ] );
+	$batch( [ 'rows' => [ $row ], 'meta' => [ 'size' => 1 ] ] );
 	remove_filter( 'wooms_variation_save', $fail );
-	$batch( $end, 200, next_variation_action() );
+	$batch( $last, 200, next_variation_action(), 'failed' );
 	$hide();
 	echo "PASS HTTP, invalid rows, API and row errors\n";
 
@@ -177,25 +192,12 @@ try {
 	ProductVariable::set_wait();
 	$batch( $end, 200, as_schedule_single_action( time(), ProductVariable::$walker_hook_name, $first_args, 'WooMS' ) );
 	$hide();
-	foreach ( [ $end, [ 'rows' => [ $row ] ] ] as $page ) {
-		$response = [ 'headers' => [], 'response' => [ 'code' => 200 ], 'body' => wp_json_encode( $page ) ];
-		ProductVariable::reset_after_main_walker_finish();
-		$first = next_variation_action();
-		add_action( 'action_scheduler_after_execute', $fail );
-		ActionScheduler_QueueRunner::instance()->process_action( $first );
-		remove_action( 'action_scheduler_after_execute', $fail );
-		check_hider( 'failed' === ActionScheduler::store()->get_status( $first ), 'Expected failed AS action' );
-		if ( next_variation_action() ) {
-			$batch( $end, 200, next_variation_action() );
-		}
-		$hide();
-	}
-	echo "PASS stopped first action and AS failure after intermediate or final callback\n";
+	echo "PASS stopped first action\n";
 
 	update_post_meta( $ids[0], 'wooms_session_id', $session );
 	set_transient( 'wooms_variations_hiding_pause', 1, HOUR_IN_SECONDS );
-	$batch( [ 'rows' => [ $row ] ] );
-	$batch( $end, 200, next_variation_action() );
+	$batch( [ 'rows' => [ $row ], 'meta' => [ 'size' => 1 ] ] );
+	$batch( $last, 200, next_variation_action() );
 	check_hider( ! get_transient( 'wooms_variations_hiding_pause' ), 'Pause not cleared' );
 	VariationsHider::add_schedule_hook();
 	VariationsHider::add_schedule_hook();

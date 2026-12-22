@@ -2,7 +2,6 @@
 
 namespace WooMS\Products;
 
-use function WooMS\request;
 use function Testeroid\ddcli;
 use Error, Throwable, WC_Product, WooMS\Helper;
 
@@ -38,13 +37,16 @@ function walker( $args = [] ) {
 
 		$now = date( "YmdHis" );
 
-		set_state( 'session_id', $now );
+		$limit = (int) get_option( 'wooms_batch_size', 20 );
+		save_import_state( [
+			'session_id' => $now, 'start_action_id' => \WooMS\IntegrationDiagnostics::current_action_id(), 'start_limit' => $limit,
+		] + array_diff_key( get_state(), [ 'stop_manual' => true, 'finish' => true, 'skipped' => true, 'catalog_changed' => true, 'zero_prices' => true ] ) );
 
 		$args = [
 			'session_id' => get_state( 'session_id' ),
 			'query_arg' => [
 				'offset' => 0,
-				'limit' => get_option( 'wooms_batch_size', 20 ),
+				'limit' => $limit,
 			],
 			'rows_in_bunch' => 0,
 			'timestamp' => $now,
@@ -56,56 +58,58 @@ function walker( $args = [] ) {
 
 	}
 
-	/**
-	 * issue https://github.com/wpcraft-ru/wooms/issues/296
-	 */
-	$url = 'entity/product';
+	if ( ! empty( $args['restart_first'] ) ) {
+		if ( ! current_page( $args ) ) {
+			return false;
+		}
+		do_action( 'wooms_main_walker_started' );
+		unset( $args['restart_first'] );
+	}
+	$query = $args['query_arg'];
+	$url = \WooMS\catalog_url( 'product', $query );
+	$data = \WooMS\IntegrationDiagnostics::catalog_request( $url, $args );
 
-	$url = add_query_arg( $args['query_arg'], $url );
-
-	// Expand attributes to get names for customentity types
-	if ( \WooMS\ProductAttributes::is_enabled() ) {
-		$url = add_query_arg( 'expand', 'attributes', $url );
+	// A late last page must not cancel a newer Products chain or trigger its cleanup.
+	if ( ! current_page( $args ) ) {
+		return false;
 	}
 
-	$url = apply_filters( 'wooms_url_get_products', $url );
-
-	$filters = [
-		'archived=false'
-	];
-
-	$filters = apply_filters( 'wooms_url_get_products_filters', $filters );
-
-	if ( ! empty( $filters ) ) {
-		$filters = implode( ';', $filters );
-		$url = add_query_arg( 'filter', $filters, $url );
-	}
-
-	$data = request( $url );
-
-	if ( isset( $data['errors'] ) ) {
-		throw new \Exception( print_r( $data['errors'], true ) );
-	}
-	if ( ! is_array( $data ) || ! isset( $data['rows'] ) || ! is_array( $data['rows'] ) ) {
-		throw new \RuntimeException( 'Invalid MoySklad product list response.' );
+	try {
+		$failure = [];
+		$rows = \WooMS\CatalogPages::accept( 'product', $args['session_id'], $query, $data, $failure, $url, ! empty( $args['interruption_attempt'] ), null, $summary );
+	} catch ( \Throwable $error ) {
+		\WooMS\ImportRecovery::page_failed( HOOK_NAME, \WooMS\IntegrationDiagnostics::page_retry_after() );
+		\WooMS\IntegrationDiagnostics::catalog_failure( 'product', 'pagination', \WooMS\IntegrationDiagnostics::catalog_reason( $error, 'wooms_product_page_invalid' ), [ 'offset' => $query['offset'] ] );
+		throw $error;
 	}
 
 	do_action( 'wooms_logger', __NAMESPACE__, sprintf( 'Отправлен запрос %s', $url ) );
 
-	//If no rows, that send 'end' and stop walker
 	if ( empty( $data['rows'] ) ) {
-		walker_finish();
-		return [ 'result' => 'finish' ];
+		return walker_finish( $args, $summary ) ? [ 'result' => 'finish' ] : false;
 	}
 
 	do_action( 'wooms_walker_start_iteration', $data );
 
-	process_rows( $data['rows'] );
+	$skipped = process_rows( $rows, $args );
+	$state = current_state( $args, $expected );
+	if ( false === $state ) {
+		return false;
+	}
+	if ( $skipped ) {
+		foreach ( $skipped as $reason => $ids ) {
+			$state['skipped'][ $reason ] = array_values( array_unique( array_merge( $state['skipped'][ $reason ] ?? [], $ids ) ) );
+		}
+		if ( ! save_import_state( $state, $expected ) ) {
+			return false;
+		}
+	}
 
 	$args['rows_in_bunch'] += count( $data['rows'] );
 	$args['query_arg']['offset'] += count( $data['rows'] );
 
-	as_schedule_single_action( time(), HOOK_NAME, [ $args ], 'WooMS' );
+	unset( $args['interruption_attempt'], $args['transport_retry'] );
+	schedule_page( [ $args ] );
 
 	do_action( 'wooms_products_batch_end' );
 
@@ -116,60 +120,117 @@ function walker( $args = [] ) {
 
 }
 
-function process_rows( $rows = [] ) {
-	$ids = [];
-	foreach ( $rows as $row ) {
-		$ids[] = $row['id'];
-
-		if ( apply_filters( 'wooms_skip_product_import', false, $row ) ) {
-			continue;
-		}
-
-		/**
-		 * в выдаче могут быть не только товары, но и вариации и мб что-то еще
-		 * птм нужна проверка что это точно продукт
-		 */
-		if ( 'variant' == $row["meta"]["type"] ) {
-			continue;
-		}
-
-		$data = apply_filters( 'wooms_product_data', [], $row );
-
-		product_update( $row, $data );
+function current_state( $args, &$expected = null ) {
+	global $wpdb;
+	$value = $wpdb->get_var( $wpdb->prepare(
+		"SELECT option_value FROM $wpdb->options WHERE option_name = %s
+		 AND NOT EXISTS (SELECT 1 FROM $wpdb->options WHERE option_name = %s)",
+		HOOK_NAME . '_state', \WooMS\ImportRecovery::PREFIX . \WooMS\IntegrationDiagnostics::current_action_id()
+	) );
+	if ( $wpdb->last_error ) {
+		\WooMS\IntegrationDiagnostics::catalog_failure( 'product', 'state', 'wooms_products_state_read_failed', [
+			'offset' => $args['query_arg']['offset'] ?? 0,
+		] );
+		throw new \RuntimeException( 'Cannot read WooMS product import state.' );
 	}
+	$expected = $value;
+	$state = maybe_unserialize( $value );
+	return ! empty( $args['session_id'] ) && $args['session_id'] === ( $state['session_id'] ?? null ) && empty( $state['stop_manual'] ) ? $state : false;
 }
 
+function current_page( $args ) {
+	return false !== current_state( $args );
+}
+
+function schedule_page( $args = [] ) {
+	$id = as_schedule_single_action( time(), HOOK_NAME, $args, 'WooMS' );
+	if ( ! $id ) {
+		\WooMS\IntegrationDiagnostics::product_queue_failed( $args[0]['query_arg']['offset'] ?? 0 );
+		$id = as_schedule_single_action( time() + MINUTE_IN_SECONDS, HOOK_NAME, $args, 'WooMS' );
+		if ( ! $id ) {
+			throw new \RuntimeException( 'Cannot schedule WooMS product import.' );
+		}
+	}
+	return $id;
+}
+
+function process_rows( $rows = [], $page = null ) {
+	$skipped = [];
+	foreach ( $rows as $row ) {
+		if ( true === ( $row['archived'] ?? false ) ) {
+			$skipped['archive'][] = $row['id'];
+			continue;
+		}
+		if ( apply_filters( 'wooms_skip_product_import', false, $row ) || 'variant' === $row['meta']['type'] ) {
+			continue;
+		}
+		$data = apply_filters( 'wooms_product_data', [], $row );
+		product_update( $row, $data, $page, $skipped );
+	}
+	if ( null === $page ) {
+		foreach ( $skipped as $reason => $ids ) {
+			\WooMS\IntegrationDiagnostics::stable_issue( $reason, $ids );
+		}
+	}
+	return $skipped;
+}
 
 /**
  * Start manually actions
  */
 function start_manually() {
-	set_state( [] );
-
-	do_action( 'wooms_products_sync_manual_start' );
-
-	as_schedule_single_action( time(), HOOK_NAME, [], 'WooMS' );
-
-	wp_redirect( admin_url( 'admin.php?page=moysklad' ) );
+	manual_action( 'manual_start', static function () {
+		if ( ! set_state( [] ) && get_state() !== [] ) {
+			throw new \RuntimeException( 'Cannot reset WooMS product import state.' );
+		}
+		do_action( 'wooms_products_sync_manual_start' );
+		schedule_page();
+	} );
 }
 
-/**
- * Stop manually actions
- */
 function stop_manually() {
-
-	as_unschedule_all_actions( HOOK_NAME );
-	set_state( 'stop_manual', 1 );
-	set_state( 'timestamp', 0 );
-	walker_finish();
-
-	/**
-	 * issue https://github.com/wpcraft-ru/wooms/issues/305
-	 */
-	set_state( 'session_id', null );
-
-	wp_redirect( admin_url( 'admin.php?page=moysklad' ) );
+	manual_action( 'manual_stop', static function () {
+		$before = get_state();
+		$jobs = as_get_scheduled_actions( [
+			'hook' => HOOK_NAME, 'group' => 'WooMS', 'status' => 'pending', 'per_page' => -1,
+		], 'ids' );
+		if ( ! empty( $before['session_id'] ) && ! current_page( $before ) ) {
+			return;
+		}
+		\WooMS\ProductVariable::set_wait();
+		$expected = null;
+		if ( ! empty( $before['session_id'] ) ) {
+			$before = current_state( $before, $expected );
+			if ( false === $before ) {
+				return;
+			}
+		}
+		$stopped = [
+			'stop_manual' => 1,
+			'timestamp' => 0,
+			'end_timestamp' => time(),
+			'session_id' => null,
+		] + $before;
+		if ( ! save_import_state( $stopped, $expected ) ) {
+			return;
+		}
+		// Cancel only jobs observed before the stop and owned by this session.
+		foreach ( $jobs as $id ) {
+			$args = \ActionScheduler::store()->fetch_action( $id )->get_args();
+			if ( ( $args[0]['session_id'] ?? null ) === ( $before['session_id'] ?? null ) || ! $args ) {
+				\ActionScheduler::store()->cancel_action( $id );
+			}
+		}
+	} );
 	exit;
+}
+
+function manual_action( $phase, $callback ) {
+	$url = admin_url( 'admin.php?page=moysklad' );
+	if ( ! \WooMS\IntegrationDiagnostics::manual_catalog_action( 'product', $phase, $callback ) ) {
+		$url = add_query_arg( 'wooms_products_error', $phase, $url );
+	}
+	wp_redirect( $url );
 }
 
 function get_session_id() {
@@ -186,12 +247,6 @@ function add_product( $data_source ) {
 	$product = new \WC_Product_Simple();
 
 	$product->set_name( wp_filter_post_kses( $data_source['name'] ) );
-
-	$product_id = $product->save();
-
-	if ( empty( $product_id ) ) {
-		return false;
-	}
 
 	$product->update_meta_data( 'wooms_id', $data_source['id'] );
 
@@ -212,18 +267,29 @@ function add_product( $data_source ) {
 /**
  * @return WC_Product | bool
  */
-function product_update( array $row, array $data = [] ) {
+function product_update( array $row, array $data = [], $page = null, &$skipped = null ) {
 
-	$product_id = 0;
-
-	$product_id = Helper::get_product_id_by_uuid( $row['id'] );
-
-	if ( ! empty( $row['archived'] ) ) {
-		if ( $product_id ) {
-			wp_delete_post( $product_id );
+	if ( null === $page ) {
+		try {
+			$type = $row['meta']['type'] ?? null;
+			if ( ! in_array( $type, [ 'product', 'bundle', 'service' ], true ) ) {
+				throw new \RuntimeException( 'Invalid WooMS product type.' );
+			}
+			$zero_price = \WooMS\CatalogPages::validate_row( $type, $row );
+		} catch ( \Throwable $error ) {
+			\WooMS\IntegrationDiagnostics::catalog_failure( 'product', 'processing', \WooMS\IntegrationDiagnostics::catalog_reason( $error, 'wooms_product_row_invalid' ) );
+			return false;
 		}
+	}
+	if ( true === ( $row['archived'] ?? false ) ) {
+		skip_product( 'archive', $row['id'], $skipped );
 		return false;
 	}
+
+	if ( null === $page ) {
+		\WooMS\IntegrationDiagnostics::stable_issue( 'zero_price', $zero_price ? [ $row['id'] ] : [], [], 'point_product' );
+	}
+	$product_id = Helper::get_product_id_by_uuid( $row['id'] );
 
 	if ( empty( $product_id ) && ! empty( $row['article'] ) ) {
 		$product_id = wc_get_product_id_by_sku( $row['article'] );
@@ -236,6 +302,9 @@ function product_update( array $row, array $data = [] ) {
 
 	//создаем продукт, если не нашли
 	if ( empty( intval( $product_id ) ) ) {
+		if ( $page && ! current_page( $page ) ) {
+			return false;
+		}
 		$product_id = add_product( $row );
 	}
 
@@ -247,6 +316,11 @@ function product_update( array $row, array $data = [] ) {
 	}
 
 	$product = wc_get_product( $product_id );
+	$was_variable = $product->is_type( 'variable' );
+	if ( $was_variable && ( $row['variantsCount'] ?? null ) === 0 ) {
+		skip_product( 'children', $row['id'], $skipped );
+		return false;
+	}
 
 	/**
 	 * rename vars
@@ -264,7 +338,7 @@ function product_update( array $row, array $data = [] ) {
 	$data_of_source = $data_api;
 
 	//Set session id for product
-	if ( $session_id = get_state( 'session_id' ) ) {
+	if ( $session_id = $page['session_id'] ?? get_state( 'session_id' ) ) {
 		$product->update_meta_data( 'wooms_session_id', $session_id );
 	}
 
@@ -302,17 +376,6 @@ function product_update( array $row, array $data = [] ) {
 		}
 	}
 
-	//Price Retail 'salePrices'
-	if ( isset( $data_of_source['salePrices'][0]['value'] ) ) {
-
-		$price_source = floatval( $data_of_source['salePrices'][0]['value'] );
-
-		$price = floatval( $price_source ) / 100;
-
-		$product->set_price( $price );
-		$product->set_regular_price( $price );
-	}
-
 	$product->update_meta_data( 'wooms_id', $data_api['id'] );
 	$product->update_meta_data( 'wooms_id_' . $data_api['id'], 1 );
 
@@ -325,7 +388,14 @@ function product_update( array $row, array $data = [] ) {
 	$product->set_status( 'publish' );
 
 	$product = apply_filters( 'wooms_product_update', $product, $row, $data );
+	if ( $was_variable && ! $product->is_type( 'variable' ) ) {
+		skip_product( 'children', $row['id'], $skipped );
+		return false;
+	}
 
+	if ( $page && ! current_page( $page ) ) {
+		return false;
+	}
 	$product_id = $product->save();
 
 	Helper::log(sprintf( 'Продукт: %s (%s) сохранен', $product->get_title(), $product_id ), __NAMESPACE__);
@@ -337,22 +407,106 @@ function product_update( array $row, array $data = [] ) {
 
 
 
-function walker_finish() {
-	set_state( 'finish', date( "Y-m-d H:i:s" ) );
+function skip_product( $reason, $uuid, &$skipped ) {
+	if ( null === $skipped ) {
+		\WooMS\IntegrationDiagnostics::stable_issue( $reason, [ $uuid ] );
+	} else {
+		$skipped[ $reason ][] = $uuid;
+	}
+}
 
-	set_state( 'end_timestamp', time() );
+/** A page may only replace the exact import state it read. */
+function save_import_state( array $state, ?string $expected = null ): bool {
+	global $wpdb;
+	$key = HOOK_NAME . '_state';
+	if ( null === $expected ) {
+		if ( set_state( $state ) || get_state() === $state ) {
+			return true;
+		}
+	} else {
+		$old = maybe_unserialize( $expected );
+		$value = apply_filters( "pre_update_option_{$key}", $state, $old, $key );
+		$value = apply_filters( 'pre_update_option', $value, $key, $old );
+		if ( $value !== $old ) {
+			do_action( 'update_option', $key, $old, $value );
+			$updated = $wpdb->query( $wpdb->prepare(
+				"UPDATE $wpdb->options SET option_value = %s WHERE option_name = %s AND BINARY option_value = %s",
+				maybe_serialize( $value ), $key, $expected
+			) );
+			if ( 1 === $updated ) {
+				wp_cache_delete( $key, 'options' );
+				wp_cache_delete( 'alloptions', 'options' );
+				$missing = wp_cache_get( 'notoptions', 'options' );
+				if ( isset( $missing[ $key ] ) ) {
+					unset( $missing[ $key ] );
+					wp_cache_set( 'notoptions', $missing, 'options' );
+				}
+				do_action( "update_option_{$key}", $old, $value, $key );
+				do_action( 'updated_option', $key, $old, $value );
+				return true;
+			}
+		}
 
-	do_action( 'wooms_main_walker_finish' );
+		$actual = $wpdb->get_var( $wpdb->prepare( "SELECT option_value FROM $wpdb->options WHERE option_name = %s", $key ) );
+		if ( ! $wpdb->last_error ) {
+			if ( $expected !== $actual ) {
+				return false;
+			}
+			if ( maybe_unserialize( $actual ) === $state ) {
+				return true;
+			}
+		}
+	}
+	\WooMS\IntegrationDiagnostics::catalog_failure( 'product', 'state', 'wooms_products_state_write_failed' );
+	throw new \RuntimeException( 'Cannot save WooMS product import state.' );
+}
+
+// Keep TLST's non-destructive finish listeners, including those checking current_action().
+function dispatch_finish( $hook, $cleanup, $complete ) {
+	$priority = $complete ? false : has_action( $hook, $cleanup );
+	if ( false !== $priority ) {
+		remove_action( $hook, $cleanup, $priority );
+	}
+	try {
+		do_action( $hook );
+	} finally {
+		if ( false !== $priority ) {
+			add_action( $hook, $cleanup, $priority );
+		}
+	}
+}
+
+function walker_finish( $args, $summary = [] ) {
+	$state = current_state( $args, $expected );
+	if ( false === $state ) {
+		return false;
+	}
+
+	$state['catalog_changed'] = ! empty( $summary['changed'] );
+	$state['zero_prices'] = ! empty( $summary['zero_prices'] );
+	if ( ! save_import_state( [ 'finish' => date( 'Y-m-d H:i:s' ), 'end_timestamp' => time() ] + $state, $expected ) ) {
+		return false;
+	}
+	if ( function_exists( 'wp_prime_option_caches' ) ) {
+		wp_prime_option_caches( [ 'wooms_notice_archive_products_walker', 'wooms_notice_children_products_walker', 'wooms_notice_zero_price' ] );
+	}
+	foreach ( [ 'archive', 'children' ] as $reason ) {
+		\WooMS\IntegrationDiagnostics::stable_issue( $reason, $state['skipped'][ $reason ] ?? [], [
+			'api_resource' => 'entity/product', 'run_id' => $args['session_id'],
+		], 'products_walker' );
+	}
+	if ( ! current_page( $args ) ) {
+		return false;
+	}
+	dispatch_finish( 'wooms_main_walker_finish', 'scheduleDeleteTrashProductsAfterMain', ! $state['catalog_changed'] );
 
 	do_action( 'wooms_recount_terms' );
+	// Preserve the journal until the variation finish can report both sets together.
+	if ( ! $state['zero_prices'] ) {
+		\WooMS\CatalogPages::finish( 'product', $args['session_id'] );
+	}
 
-	as_unschedule_all_actions( HOOK_NAME );
-
-	do_action(
-		'wooms_logger',
-		__NAMESPACE__,
-		sprintf( 'Основной обработчик продуктов завершил работу: %s', date( "Y-m-d H:i:s" ) )
-	);
+	do_action( 'wooms_logger', __NAMESPACE__, sprintf( 'Основной обработчик продуктов завершил работу: %s', date( 'Y-m-d H:i:s' ) ) );
 
 	return true;
 }
@@ -451,7 +605,7 @@ function walker_started() {
 		'query_arg' => $query_arg_default,
 	];
 
-	set_state( $state );
+	save_import_state( $state );
 
 	do_action( 'wooms_main_walker_started' );
 	do_action( 'wooms_logger', __NAMESPACE__, 'Старт основного волкера: ' . $now );
@@ -459,6 +613,9 @@ function walker_started() {
 
 
 function render_ui() {
+	if ( isset( $_GET['wooms_products_error'] ) ) {
+		echo '<div class="notice notice-error"><p>Не удалось запустить или остановить импорт товаров. Подробности в журнале WooMS.</p></div>';
+	}
 	printf( '<h2>%s</h2>', 'Каталог и базовые продукты' );
 
 	$strings = [];

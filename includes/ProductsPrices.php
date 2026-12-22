@@ -10,33 +10,76 @@ add_filter('wooms_product_update', __NAMESPACE__  . '\\product_chg_price', 10, 2
 add_filter('wooms_variation_save', __NAMESPACE__  . '\\product_chg_price', 10, 2);
 add_action('admin_init', __NAMESPACE__  . '\\add_settings', 101);
 
-function product_chg_price($product, $data_api)
+/** Return the selected price record, keeping the distinction between zero and a missing price. */
+function selected_price(array $row, $name): ?array
 {
-  $product_id = $product->get_id();
-
-  $price = 0;
-  $price_meta = [];
-
-  if ($price_name = get_option('wooms_price_id')) {
-    foreach ($data_api["salePrices"] as $price_item) {
-      if ($price_item["priceType"]['name'] == $price_name) {
-        $price = $price_item["value"];
-        $price_meta = $price_item;
+  $selected = null;
+  if (array_key_exists('salePrices', $row) && !is_array($row['salePrices'])) {
+    throw new \RuntimeException('wooms_price_invalid');
+  }
+  $prices = $row['salePrices'] ?? [];
+  foreach ($prices as $item) {
+    if ($name === '' || ($item['priceType']['name'] ?? '') === $name) {
+      if (!is_array($item) || !is_numeric($item['value'] ?? null) || !is_finite((float) $item['value'])) {
+        throw new \RuntimeException('wooms_price_invalid');
       }
+      $selected = $item;
+      break;
     }
   }
-
-  if (empty($price)) {
-    $price = floatval($data_api['salePrices'][0]['value']);
-    $price_meta = $data_api['salePrices'][0];
+  if ($selected === null) {
+    return null;
   }
 
-  $price = apply_filters('wooms_product_price', $price, $data_api, $product_id, $price_meta);
+  $identifiers = static function ($type) {
+    $id = $type['id'] ?? null;
+    $href = $type['meta']['href'] ?? null;
+    $path = is_string($href) ? wp_parse_url($href, PHP_URL_PATH) : null;
+    $href_id = is_string($path) ? basename($path) : '';
+    $ids = is_string($id) && wp_is_uuid($id) ? [strtolower($id)] : [];
+    if (wp_is_uuid($href_id)) {
+      $ids[] = strtolower($href_id);
+    }
+    return array_unique($ids);
+  };
+  $type = $selected['priceType'] ?? [];
+  $ids = $identifiers($type);
+  foreach ($prices as $item) {
+    $other = $item['priceType'] ?? [];
+    $other_ids = $identifiers($other);
+    $other_name = $other['name'] ?? '';
+    // A name-only entry remains comparable. An entry without a usable identity or name is ambiguous.
+    $same = $ids && $other_ids ? array_intersect($ids, $other_ids)
+      : ($type['name'] ?? '') === $other_name || (!$other_ids && (!is_string($other_name) || $other_name === ''));
+    if (!$same) {
+      continue;
+    }
+    if (count($other_ids) > 1 || (!$other_ids && (isset($other['id']) || isset($other['meta']['href'])))
+      || !is_numeric($item['value'] ?? null) || !is_finite((float) $item['value'])) {
+      throw new \RuntimeException('wooms_price_invalid');
+    }
+    if ((float) $item['value'] !== (float) $selected['value']) {
+      throw new \RuntimeException('wooms_price_conflict');
+    }
+  }
+  return $selected;
+}
 
-  $price = floatval($price) / 100;
-  $price = round($price, 2);
-  $product->set_regular_price($price);
-
+function product_chg_price($product, $row)
+{
+  $selected = selected_price($row, (string) get_option('wooms_price_id'));
+  if ($selected !== null && (float) $selected['value'] !== 0.0) {
+    $value = apply_filters('wooms_product_price', (float) $selected['value'], $row, $product->get_id(), $selected);
+    if (!is_numeric($value) || !is_finite((float) $value)) {
+      throw new \RuntimeException('wooms_price_invalid');
+    }
+    $value = round((float) $value / 100, 2);
+    if ($value == 0) {
+      return $product;
+    }
+    $product->set_regular_price($value);
+    $product->set_price($value);
+  }
   return $product;
 }
 
@@ -49,7 +92,7 @@ function add_settings()
     $title = 'Тип Цены',
     $callback = function($args) {
       printf('<input type="text" name="%s" value="%s" />', $args['key'], $args['value']);
-      echo '<p><small>Укажите наименование цены, если нужно выбрать специальный тип цен. Система будет проверять такой тип цены и если он указан то будет подставлять его вместо базового.</small></p>';
+      echo '<p><small>Укажите наименование цены, если нужно выбрать специальный тип цен. При отсутствии выбранного типа цены текущая цена сохраняется.</small></p>';
     },
     $page = 'mss-settings',
     $section = 'woomss_section_other',

@@ -152,9 +152,9 @@ it('records timeout and fatal shutdown with nested final-update arguments', func
     $incidents['actions'][] = $id;
     do_action('action_scheduler_failed_action', $id, 300);
     do_action('action_scheduler_unexpected_shutdown', $id, array('type' => E_ERROR, 'message' => 'private fatal details', 'file' => __FILE__, 'line' => __LINE__));
-    expect(array_column($incidents['issues'], 'code'))->toBe(array('webhook_action_timed_out', 'webhook_action_shutdown'));
+    expect(array_column($incidents['issues'], 'code'))->toBe(array('webhook_action_timed_out'));
     expect($incidents['issues'][0]['context']['timeout_seconds'])->toBe(300);
-    expect($incidents['issues'][1]['context']['post_id'])->toBe(456);
+    expect($incidents['issues'][0]['context']['post_id'])->toBe(456);
 });
 
 it('does not duplicate the worker retry decision as an unhandled scheduler failure', function () use (&$incidents): void {

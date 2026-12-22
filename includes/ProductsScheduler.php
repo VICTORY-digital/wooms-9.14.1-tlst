@@ -11,15 +11,19 @@ use const WooMS\OPTION_KEY as OPTION_KEY;
 add_action('wooms_monitoring', __NAMESPACE__ . '\\check_schedule');
 
 add_action('init', function () {
-  if (!as_next_scheduled_action('wooms_monitoring')) {
-    as_schedule_recurring_action(time(), 60, 'wooms_monitoring', [], 'WooMS');
-  }
+  \WooMS\IntegrationDiagnostics::ensure_scheduled('wooms_monitoring',
+    static fn() => as_schedule_recurring_action(time(), 60, 'wooms_monitoring', [], 'WooMS'));
 });
 
 add_action('admin_init', __NAMESPACE__ . '\\add_settings', 20);
 
 
 function check_schedule(){
+
+  $timer = HOUR_IN_SECONDS * intval(get_config('walker_cron_timer') ?? 12);
+  if ( \WooMS\ImportRecovery::watch($timer) ) {
+    return false;
+  }
 
   if(empty(get_config('walker_cron_enabled'))){
     return false;
@@ -31,14 +35,13 @@ function check_schedule(){
 
   $end_timestamp = \WooMS\Products\get_state('end_timestamp') ?? 0;
 
-  $timer = 60 * 60 * intval(get_config('walker_cron_timer') ?? 12);
   $time_has_passed = time() - $end_timestamp;
 
   if ($time_has_passed < $timer) {
     return false;
   }
 
-  return as_schedule_single_action(time(), \WooMS\Products\HOOK_NAME, [], 'WooMS');
+  return \WooMS\Products\schedule_page();
 }
 
 

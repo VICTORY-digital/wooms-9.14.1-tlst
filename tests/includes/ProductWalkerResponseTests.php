@@ -9,7 +9,7 @@ beforeEach(function () use (&$walker_response): void {
 
     $walker_response = array(
         'responses' => array(), 'calls' => array(), 'scheduled' => array(),
-        'finished' => 0, 'recounted' => 0, 'iterations' => array(), 'batches' => 0,
+        'issues' => [], 'finished' => 0, 'recounted' => 0, 'iterations' => array(), 'batches' => 0,
         'options' => array(), 'hooks' => array(),
     );
     $missing = new stdClass();
@@ -21,7 +21,7 @@ beforeEach(function () use (&$walker_response): void {
     $walker_response['logger'] = new class extends WC_Logger {
         public function log($level, $message, $context = array()) {}
     };
-    // Finish also cancels pending pagination actions; rollback preserves the pre-test queue.
+    // Rollback preserves the pre-test queue.
     $wpdb->query('START TRANSACTION');
     foreach (array(
         'wooms_main_walker_finish', 'wooms_recount_terms', 'wooms_logger', 'wooms_logger_error',
@@ -34,7 +34,7 @@ beforeEach(function () use (&$walker_response): void {
     }
     $walker_response['args'] = array(
         'session_id' => 'walker-response-' . wp_generate_uuid4(),
-        'query_arg' => array('offset' => 100, 'limit' => 3), 'rows_in_bunch' => 100,
+        'query_arg' => array('offset' => 0, 'limit' => 3), 'rows_in_bunch' => 0,
     );
     $walker_response['state'] = $walker_response['args'] + array('finish' => 'unchanged', 'end_timestamp' => 123);
     update_option('wooms_products_walker_state', $walker_response['state']);
@@ -65,6 +65,9 @@ beforeEach(function () use (&$walker_response): void {
     add_filter('pre_http_request', $walker_response['http_filter'], PHP_INT_MAX, 3);
     add_filter('pre_as_schedule_single_action', $walker_response['schedule_filter'], PHP_INT_MAX, 5);
     add_filter('woocommerce_logging_class', $walker_response['logger_filter'], PHP_INT_MAX);
+    add_action('wooms_integration_issue', static function ($issue) use (&$walker_response): void {
+        $walker_response['issues'][] = $issue;
+    });
     add_action('wooms_main_walker_finish', static function () use (&$walker_response): void { $walker_response['finished']++; });
     add_action('wooms_main_walker_finish', 'WooMS\\ProductsHider\\add_task_for_hide');
     add_action('wooms_recount_terms', static function () use (&$walker_response): void { $walker_response['recounted']++; });
@@ -145,7 +148,7 @@ it('preserves explicit API errors without completing the product walker', functi
     }
 
     expect($exception)->toBeInstanceOf(Exception::class)
-        ->and($exception->getMessage())->toContain('1056')
+        ->and(array_column($walker_response['issues'], 'code'))->toBe(['api_authentication_failed'])
         ->and($walker_response['calls'])->toHaveCount(2)
         ->and($walker_response['finished'])->toBe(0)
         ->and($walker_response['recounted'])->toBe(0)
@@ -154,38 +157,31 @@ it('preserves explicit API errors without completing the product walker', functi
         ->and(ActionScheduler::store()->get_status($walker_response['pending_id']))->toBe(ActionScheduler_Store::STATUS_PENDING);
 });
 
-it('finishes an explicitly empty page and schedules the native hider only when enabled', function (bool $hiding_enabled) use (&$walker_response): void {
-    update_option('wooms_product_hiding_disable', $hiding_enabled ? 0 : 1);
-    $walker_response['responses'] = array($walker_response['response']('{"rows":[]}'));
+it('finishes a complete empty list without enabling the parent hider', function (bool $disabled) use (&$walker_response): void {
+    update_option('wooms_product_hiding_disable', (int) $disabled);
+    $walker_response['responses'] = array($walker_response['response']('{"meta":{"size":0,"offset":0,"limit":3},"rows":[]}'));
 
     expect(WooMS\Products\walker($walker_response['args']))->toBe(array('result' => 'finish'))
         ->and($walker_response['finished'])->toBe(1)
         ->and($walker_response['recounted'])->toBe(1)
-        ->and($walker_response['iterations'])->toBeEmpty()
-        ->and($walker_response['batches'])->toBe(0)
+        ->and($walker_response['scheduled'])->toBeEmpty()
         ->and(WooMS\Products\get_state('end_timestamp'))->toBeGreaterThan(123)
-        ->and(ActionScheduler::store()->get_status($walker_response['pending_id']))->toBe(ActionScheduler_Store::STATUS_CANCELED);
-    expect(array_column($walker_response['scheduled'], 'hook'))
-        ->toBe($hiding_enabled ? array(WooMS\ProductsHider\HOOK_NAME) : array());
-    if ($hiding_enabled) {
-        expect($walker_response['scheduled'][0]['args'])->toBe(array())
-            ->and($walker_response['scheduled'][0]['group'])->toBe('WooMS');
-    }
-})->with(array('enabled' => true, 'disabled' => false));
+        ->and(ActionScheduler::store()->get_status($walker_response['pending_id']))->toBe(ActionScheduler_Store::STATUS_PENDING);
+})->with([true, false]);
 
-it('processes a valid page while preserving skip and variant behavior and advancing pagination', function () use (&$walker_response): void {
-    $prefix = wp_generate_uuid4();
-    $rows = array(
-        array('id' => $prefix . '-skip', 'meta' => array('type' => 'product')),
-        array('id' => $prefix . '-variant', 'meta' => array('type' => 'variant')),
-        array('id' => $prefix . '-product', 'meta' => array('type' => 'product')),
-    );
+it('processes a valid page while preserving skips and advancing pagination', function () use (&$walker_response): void {
+    $rows = [];
+    for ($i = 0; $i < 3; ++$i) {
+        $uuid = wp_generate_uuid4();
+        $rows[] = ['id' => $uuid, 'variantsCount' => 0,
+            'meta' => ['type' => 'product', 'href' => WooMS\get_api_url('entity/product/' . $uuid)]];
+    }
     $seen = array();
     $processed = array();
     $add_attempts = array();
     add_filter('wooms_skip_product_import', static function ($skip, $row) use (&$seen, $rows) {
         $seen[] = $row['id'];
-        return $row['id'] === $rows[0]['id'];
+        return in_array($row['id'], [$rows[0]['id'], $rows[1]['id']], true);
     }, 10, 2);
     add_filter('wooms_product_data', static function ($data, $row) use (&$processed) {
         $processed[] = $row['id'];
@@ -196,7 +192,8 @@ it('processes a valid page while preserving skip and variant behavior and advanc
         $add_attempts[] = $row['id'];
         return false;
     }, 10, 2);
-    $walker_response['responses'] = array($walker_response['response'](wp_json_encode(array('rows' => $rows))));
+    $meta = ['size' => 3, 'offset' => 0, 'limit' => 3];
+    $walker_response['responses'] = array($walker_response['response'](wp_json_encode(array('rows' => $rows, 'meta' => $meta))));
     $next = $walker_response['args'];
     $next['query_arg']['offset'] += 3;
     $next['rows_in_bunch'] += 3;
@@ -208,7 +205,7 @@ it('processes a valid page while preserving skip and variant behavior and advanc
         ->and($walker_response['calls'])->toHaveCount(1)
         ->and($walker_response['finished'])->toBe(0)
         ->and($walker_response['recounted'])->toBe(0)
-        ->and($walker_response['iterations'])->toBe(array(array('rows' => $rows)))
+        ->and($walker_response['iterations'])->toBe(array(array('rows' => $rows, 'meta' => $meta)))
         ->and($walker_response['batches'])->toBe(1)
         ->and($walker_response['scheduled'])->toHaveCount(1)
         ->and($walker_response['scheduled'][0]['hook'])->toBe(WooMS\Products\HOOK_NAME)

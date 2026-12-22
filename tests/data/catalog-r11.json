@@ -1,0 +1,129 @@
+{
+  "product": {
+    "size": 72,
+    "limit": 20,
+    "pages": [
+      [0, 20, false, true],
+      [20, 20, true, true],
+      [40, 20, true, true],
+      [60, 12, true, false],
+      [72, 0, true, false]
+    ],
+    "pageQuery": ["expand", "filter", "offset", "limit"],
+    "rowQuery": ["expand"],
+    "folderQuery": [],
+    "fields": {
+      "id": "string",
+      "archived": "boolean",
+      "variantsCount": "integer",
+      "salePrices": "array",
+      "attributes": "array"
+    }
+  },
+  "variant": {
+    "size": 211,
+    "limit": 30,
+    "pages": [
+      [0, 30, false, true],
+      [30, 30, true, true],
+      [60, 30, true, true],
+      [90, 30, true, true],
+      [120, 30, true, true],
+      [150, 30, true, true],
+      [180, 30, true, true],
+      [210, 1, true, false],
+      [211, 0, true, false]
+    ],
+    "pageQuery": ["filter", "offset", "limit"],
+    "rowQuery": [],
+    "parentQuery": [],
+    "fields": {
+      "id": "string",
+      "archived": "boolean",
+      "salePrices": "array",
+      "characteristics": "array"
+    }
+  },
+  "single_product": {
+    "size": 1,
+    "limit": 1000,
+    "pages": [
+      [0, 1, false, false]
+    ],
+    "pageQuery": ["expand", "filter"],
+    "rowQuery": [],
+    "folderQuery": [],
+    "fields": {
+      "id": "string",
+      "archived": "boolean",
+      "variantsCount": "integer",
+      "salePrices": "array",
+      "attributes": "array",
+      "stock": "double",
+      "quantity": "double"
+    }
+  },
+  "single_variants": {
+    "size": 3,
+    "limit": 20,
+    "pages": [
+      [0, 3, false, false]
+    ],
+    "pageQuery": ["filter", "offset", "limit"],
+    "rowQuery": [],
+    "parentQuery": [],
+    "fields": {
+      "id": "string",
+      "archived": "boolean",
+      "salePrices": "array",
+      "characteristics": "array"
+    }
+  },
+  "direct_product": {
+    "rowQuery": [],
+    "folderQuery": [],
+    "fields": {
+      "id": "string",
+      "archived": "boolean",
+      "variantsCount": "integer",
+      "salePrices": "array",
+      "attributes": "array"
+    }
+  },
+  "direct_variant": {
+    "rowQuery": [],
+    "parentQuery": [],
+    "fields": {
+      "id": "string",
+      "archived": "boolean",
+      "salePrices": "array",
+      "characteristics": "array"
+    }
+  },
+  "archive_sample": {
+    "size": 39,
+    "limit": 1,
+    "pages": [
+      [0, 1, false, true]
+    ],
+    "pageQuery": ["filter", "offset", "limit"],
+    "rowQuery": [],
+    "folderQuery": [],
+    "fields": {
+      "id": "string",
+      "archived": "boolean",
+      "variantsCount": "integer",
+      "salePrices": "array"
+    }
+  },
+  "direct_archive": {
+    "rowQuery": [],
+    "folderQuery": [],
+    "fields": {
+      "id": "string",
+      "archived": "boolean",
+      "variantsCount": "integer",
+      "salePrices": "array"
+    }
+  }
+}

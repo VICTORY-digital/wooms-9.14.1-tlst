@@ -8,16 +8,23 @@ class Helper {
 		return \WooMS\Products\get_session_id();
 	}
 
+	public static function product_uuid( $uuid ) {
+		if ( strpos( $uuid, 'http' ) !== false ) {
+			$uuid = rtrim( explode( '?', $uuid, 2 )[0], '/' );
+			$uuid = str_replace( 'https://online.moysklad.ru/api/remap/1.1/entity/product/', '', $uuid );
+			$uuid = str_replace( 'https://online.moysklad.ru/api/remap/1.2/entity/product/', '', $uuid );
+			$uuid = str_replace( 'https://api.moysklad.ru/api/remap/1.2/entity/product/', '', $uuid );
+		}
+
+		return $uuid;
+	}
+
 	/**
 	 * we have to use this method, instead lagacy
 	 */
 	public static function get_product_id_by_uuid( $uuid ) {
 
-		if ( strpos( $uuid, 'http' ) !== false ) {
-			$uuid = str_replace( 'https://online.moysklad.ru/api/remap/1.1/entity/product/', '', $uuid );
-			$uuid = str_replace( 'https://online.moysklad.ru/api/remap/1.2/entity/product/', '', $uuid );
-			$uuid = str_replace( 'https://api.moysklad.ru/api/remap/1.2/entity/product/', '', $uuid );
-		}
+		$uuid = self::product_uuid( $uuid );
 
 		$posts = get_posts( [
 			'post_type' => [ 'product', 'product_variation' ],

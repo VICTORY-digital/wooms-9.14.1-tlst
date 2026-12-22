@@ -26,41 +26,37 @@ class SalePrices
   public static function update_product($product, $value)
   {
 
+    $regular = ProductsPrices\selected_price($value, (string) get_option('wooms_price_id'));
     $product_id = $product->get_id();
-
-    $price_name = esc_html(get_option('wooms_price_sale_name'));
-
+    $price_name = (string) get_option('wooms_price_sale_name');
 
     if (empty($price_name)) {
-      $product->set_sale_price('');
-      return $product;
-    }
-
-    if (empty($value['salePrices'])) {
-      $product->set_sale_price('');
-      do_action(
-        'wooms_logger_error',
-        __CLASS__,
-        sprintf('Нет цен для продукта %s', $product_id)
-      );
-
-      return $product;
-    }
-
-    $sale_price = 0;
-    $price_meta = [];
-    foreach ($value['salePrices'] as $price) {
-
-      if ($price['priceType']["name"] == $price_name && floatval($price['value']) > 0) {
-        $sale_price = floatval($price['value'] / 100);
-        $price_meta = $price;
+      if ($regular !== null) {
+        $product->set_sale_price('');
       }
+      return $product;
     }
 
+    $price_meta = ProductsPrices\selected_price($value, $price_name);
+    if ($price_meta === null) {
+      return $product;
+    }
+    if ((float) $price_meta['value'] <= 0) {
+      $product->set_sale_price('');
+      return $product;
+    }
+    if ($regular === null || (float) $product->get_regular_price('edit') <= 0) {
+      return $product;
+    }
+    $sale_price = (float) $price_meta['value'] / 100;
     $sale_price = apply_filters('wooms_sale_price', $sale_price, $value, $product_id, $price_meta);
 
-    if ($sale_price) {
+    if (is_numeric($sale_price) && is_finite((float) $sale_price)) {
       $sale_price = round($sale_price, 2);
+      if ($sale_price <= 0) {
+        $product->set_sale_price('');
+        return $product;
+      }
       $sale_price = (string) $sale_price;
       $product->set_sale_price($sale_price);
 
@@ -75,7 +71,7 @@ class SalePrices
         )
       );
     } else {
-      $product->set_sale_price('');
+      throw new \RuntimeException('wooms_price_invalid');
     }
 
     return $product;

@@ -2,69 +2,20 @@
 
 namespace WooMS\ProductsHider;
 
-use WooMS\Helper;
+defined('ABSPATH') || exit;
 
 const HOOK_NAME = 'wooms_schedule_clear_old_products_walker';
 
 add_action('init', function () {
   add_action(HOOK_NAME, __NAMESPACE__ . '\\walker');
-  add_action('wooms_main_walker_finish', __NAMESPACE__ . '\\add_task_for_hide');
   add_action('wooms_main_walker_started', __NAMESPACE__ . '\\remove_task_for_hide');
-  add_action('admin_init', __NAMESPACE__ . '\\add_settings');
   add_action('wooms_tools_sections', __NAMESPACE__ . '\\display_state', 22);
 });
 
+// Keep the old AS callback and public readers. A session marker cannot authorize unpublishing.
 function walker($state = [])
 {
-  if (is_disable()) {
-    return;
-  }
-
-  do_action(
-    'wooms_logger',
-    __NAMESPACE__,
-    sprintf('Проверка очереди скрытия продуктов: %s', date("Y-m-d H:i:s"))
-  );
-
-  $products = get_products_old_session();
-
-  if (empty($products)) {
-
-    do_action('wooms_recount_terms');
-    do_action(
-      'wooms_logger',
-      __NAMESPACE__,
-      sprintf('Финиш скрытия продуктов: %s', date("Y-m-d H:i:s"))
-    );
-    return;
-  }
-
-  $ids = [];
-  foreach ($products as $product_id) {
-    $product = wc_get_product($product_id);
-    $ids[] = $product_id;
-
-    $product->set_status('draft');
-
-    $product->set_catalog_visibility('hidden');
-    $product->save();
-
-	Helper::log(sprintf('Скрытие продукта: %s', $product_id), __NAMESPACE__);
-
-  }
-
-  $state['ids'] = $ids;
-  if (empty($state['count'])) {
-    $state['count'] = count($products);
-  } else {
-    $state['count'] += count($products);
-  }
-
-  as_schedule_single_action(time(), HOOK_NAME, [$state], 'WooMS');
-
-  do_action('wooms_hide_old_product', $products);
-
-  return true;
+  return;
 }
 
 function get_session()
@@ -74,11 +25,7 @@ function get_session()
 
 function add_task_for_hide()
 {
-  if (is_disable()) {
-    return;
-  }
-
-  as_schedule_single_action(time(), HOOK_NAME, [], 'WooMS');
+  return;
 }
 
 function remove_task_for_hide()
@@ -135,11 +82,7 @@ function get_products_old_session()
  */
 function is_disable()
 {
-  if (get_option('wooms_product_hiding_disable')) {
-    return true;
-  }
-
-  return false;
+  return true;
 }
 
 
@@ -148,16 +91,7 @@ function display_state()
 
   $strings = [];
 
-  if (is_disable()) {
-    $strings[] = 'Обработчик скрытия продуктов отключен в настройках';
-  }
-
-  if (as_next_scheduled_action(HOOK_NAME)) {
-    $strings[] = 'Статус: <strong>Продукты скрываются в фоне очередями</strong>';
-
-  } else {
-    $strings[] = sprintf('Очередь последний раз завершилась: %s', wooms_get_timestamp_last_job_by_hook(HOOK_NAME));
-  }
+  $strings[] = 'Скрытие товаров по метке импорта отключено. Старые задания не изменяют товары.';
 
   $strings[] = sprintf('Очередь задач: <a href="%s">открыть</a>', admin_url('admin.php?page=wc-status&tab=action-scheduler&s=wooms_schedule_clear_old_products_walker&orderby=schedule&order=desc'));
 
@@ -167,24 +101,4 @@ function display_state()
   foreach ($strings as $string) {
     printf('<p>%s</p>', $string);
   }
-}
-
-function add_settings()
-{
-  $option_name = 'wooms_product_hiding_disable';
-  register_setting('mss-settings', $option_name);
-  add_settings_field(
-    $id = $option_name,
-    $title = 'Отключить скрытие продуктов',
-    $callback = function ($args) {
-      printf('<input type="checkbox" name="%s" value="1" %s />', $args['name'], checked(1, $args['value'], false));
-      printf('<p><small>%s</small></p>', 'Если включить опцию, то обработчик скрытия продуктов из каталога будет отключен. Иногда это бывает полезно.');
-    },
-    $page = 'mss-settings',
-    $section = 'wooms_products_and_attributes',
-    $args = [
-      'name' => $option_name,
-      'value' => get_option($option_name),
-    ]
-  );
 }

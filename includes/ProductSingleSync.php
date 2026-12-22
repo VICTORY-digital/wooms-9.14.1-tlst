@@ -2,8 +2,6 @@
 
 namespace WooMS;
 
-use function WooMS\request;
-
 if (!defined('ABSPATH')) {
   exit; // Exit if accessed directly
 }
@@ -45,23 +43,13 @@ class ProductSingleSync
    */
   public static function add_schedule_hook()
   {
-    if (self::is_wait()) {
+    if (self::is_wait() || get_transient('wooms_single_failed')) {
       return;
     }
 
-    if (as_next_scheduled_action('wooms_product_single_update_schedule')) {
-      return;
-    }
-
-    $state = self::get_state();
-
-    // Adding schedule hook
-    as_schedule_single_action(
-      time() + 30,
-      'wooms_product_single_update_schedule',
-      $state,
-      'WooMS'
-    );
+    $hook = 'wooms_product_single_update_schedule';
+    IntegrationDiagnostics::ensure_scheduled($hook,
+      static fn() => as_schedule_single_action(time() + 30, $hook, self::get_state(), 'WooMS'));
   }
 
 
@@ -125,8 +113,12 @@ class ProductSingleSync
       return false;
     }
 
-    $product  = wc_get_product($product_id);
-    $wooms_id = $product->get_meta('wooms_id', true);
+    $product = wc_get_product($product_id);
+    $wooms_id = $product ? $product->get_meta('wooms_id', true) : null;
+    if (!is_string($wooms_id) || !wp_is_uuid($wooms_id)) {
+      IntegrationDiagnostics::catalog_failure('variant', 'processing', 'wooms_single_product_link_invalid', ['post_id' => (int) $product_id]);
+      throw new \RuntimeException('Invalid WooMS single product link.');
+    }
 
     $url_args = array(
       'limit'  => 20,
@@ -137,8 +129,7 @@ class ProductSingleSync
       $url_args['offset'] = $offset;
     }
 
-    $url = 'entity/variant/?filter=productid=' . $wooms_id;
-    $url = add_query_arg($url_args, $url);
+    $url = self::variants_url($wooms_id, $url_args);
 
     do_action(
       'wooms_logger',
@@ -146,27 +137,40 @@ class ProductSingleSync
       sprintf('API запрос на вариации: %s (продукт ID %s)', $url, $product_id)
     );
 
-    $data_api = request($url);
-
-    if (empty($data_api['rows'])) {
-      //finish
-      self::set_state('product_id', 0);
+    $data_api = IntegrationDiagnostics::catalog_request($url);
+    $offset = (int) $url_args['offset'];
+    $failure = [];
+    try {
+      $rows = CatalogPages::accept('variant', $wooms_id, $url_args, $data_api, $failure, $url, false, 'single', $summary);
+      if ($failure) {
+        throw new \RuntimeException('Incomplete single variation page.');
+      }
+    } catch (\Throwable $error) {
       self::set_state('offset', 0);
+      set_transient('wooms_single_failed', 1, HOUR_IN_SECONDS);
+      IntegrationDiagnostics::catalog_failure('variant', 'pagination', IntegrationDiagnostics::catalog_reason($error, 'wooms_single_variation_page_invalid'), ['post_id' => (int) $product_id, 'offset' => $offset]);
+      throw $error;
+    }
+
+    if (!$rows) {
+      IntegrationDiagnostics::stable_issue('zero_price', $summary['zero_prices'], ['api_resource' => 'entity/variant'], 'point_variant');
+      CatalogPages::finish('single', $wooms_id);
       $product->delete_meta_data('wooms_need_update_variations');
       $product->save();
-
+      self::set_state('product_id', 0);
+      self::set_state('offset', 0);
       return true;
     }
 
-    $i = 0;
-    foreach ($data_api['rows'] as $item) {
-      $i++;
-
-	  \WooMS\ProductVariable::update_variation( $item );
-    //   do_action('wooms_products_variations_item', $item);
+    foreach ($rows as $item) {
+      if (!ProductVariable::update_variation($item)) {
+        self::set_state('offset', 0);
+        IntegrationDiagnostics::catalog_failure('variant', 'processing', 'wooms_single_variation_save_failed', ['post_id' => (int) $product_id, 'offset' => $offset]);
+        throw new \RuntimeException('WooMS single variation update failed.');
+      }
     }
 
-    self::set_state('offset', self::get_state('offset') + $i);
+    self::set_state('offset', $offset + count($rows));
 
     return true;
   }
@@ -230,6 +234,33 @@ class ProductSingleSync
     }
   }
 
+  public static function variants_url($uuid, array $query)
+  {
+    return add_query_arg($query, 'entity/variant/?filter=archived=false;productid=' . $uuid);
+  }
+
+  public static function product_url($uuid)
+  {
+    $url = 'entity/assortment?filter=id=' . $uuid;
+
+    // Расширяем атрибуты для получения имен справочников
+    if ( \WooMS\ProductAttributes::is_enabled() ) {
+      $url = add_query_arg( 'expand', 'attributes', $url );
+    }
+
+    return $url;
+  }
+
+  public static function product_row($data, $uuid)
+  {
+    $row = $data['rows'][0] ?? null;
+    if (!empty($data['errors']) || !is_array($data['rows'] ?? null) || count($data['rows']) !== 1 || ($row['id'] ?? null) !== $uuid
+        || (array_key_exists('archived', $row) && !is_bool($row['archived']))) {
+      return false;
+    }
+    return $row;
+  }
+
   /**
    * sync
    */
@@ -250,24 +281,17 @@ class ProductSingleSync
       return false;
     }
 
-    $url = 'entity/assortment?filter=id=' . $uuid;
-
-    // Расширяем атрибуты для получения имен справочников
-    if ( \WooMS\ProductAttributes::is_enabled() ) {
-      $url = add_query_arg( 'expand', 'attributes', $url );
-    }
-
-    $data = request($url);
-
-    if (!isset($data['rows'][0])) {
+    $url = self::product_url($uuid);
+    $data = IntegrationDiagnostics::catalog_request($url);
+    $row = self::product_row($data, $uuid);
+    if (!$row) {
+      IntegrationDiagnostics::catalog_failure('product', 'pagination', 'wooms_single_product_page_invalid', ['post_id' => (int) $product_id]);
       return false;
     }
 
-    $row = $data['rows'][0];
-
     do_action('wooms_product_data_item', $row);
 
-    if (empty($row['variantsCount'])) {
+    if (true === ($row['archived'] ?? false) || empty($row['variantsCount'])) {
       return false;
     }
 

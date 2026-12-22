@@ -20,7 +20,7 @@ class ProductVariableImage
 
         add_action('wooms_variaion_image_sync', [__CLASS__, 'walker']);
 
-        add_filter('wooms_variation_save', [__CLASS__, 'add_image_task'], 10, 3);
+        add_filter('wooms_variation_save', [__CLASS__, 'add_image_task'], 10, 4);
         add_action('init', [__CLASS__, 'add_schedule_hook']);
         add_action('wooms_wakler_variations_finish', [__CLASS__, 'restart']);
     }
@@ -125,7 +125,7 @@ class ProductVariableImage
      *
      * use hook $variation = apply_filters('wooms_variation_save', $variation, $variant_data, $product_id);
      */
-    public static function add_image_task($variation, $variant_data, $product_id)
+    public static function add_image_task($variation, $variant_data, $product_id, $img_metadata = null)
     {
 
         if (empty($variant_data['images']['meta']['href'])) {
@@ -133,7 +133,9 @@ class ProductVariableImage
         }
 
         $href = $variant_data['images']['meta']['href'];
-        $img_metadata = request($href);
+        if (func_num_args() < 4) {
+            $img_metadata = request($href);
+        }
 
         if (empty($img_metadata['rows'][0])) {
             return $variation;

@@ -1569,7 +1569,7 @@ class OrderUpdateFromMoySklad
             return;
         }
 
-        $data_order = request('entity/customerorder/' . $order_uuid);
+        $data_order = IntegrationDiagnostics::webhook_request('entity/customerorder/' . $order_uuid);
         if (empty($data_order['id']) || strtolower((string) $data_order['id']) !== $order_uuid) {
             throw new \RuntimeException('MoySklad order request failed for webhook ' . $request_id);
         }

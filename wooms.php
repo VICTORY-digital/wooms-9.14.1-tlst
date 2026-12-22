@@ -132,9 +132,19 @@ function get_api_url($path)
 	return $url = 'https://api.moysklad.ru/api/remap/1.2/'.$path;
 }
 
-function request($path = '', $data = array(), $type = 'GET', $require_http_ok = false)
+// Legacy query aliases used by WooMS filters (wpcraft-ru/wooms#177).
+function request_url($path)
 {
 	$url = MoySkladApiUrl::normalize($path);
+	return false === $url ? false : strtr($url, [
+		'product_id' => 'product.id', 'store_id' => 'store.id', 'consignment_id' => 'consignment.id',
+		'variant_id' => 'variant.id', 'productFolder_id' => 'productFolder.id',
+	]);
+}
+
+function request($path = '', $data = array(), $type = 'GET', $require_http_ok = false)
+{
+	$url = request_url($path);
 	if (false === $url) {
 		do_action(
 			'wooms_logger_error',
@@ -145,13 +155,6 @@ function request($path = '', $data = array(), $type = 'GET', $require_http_ok = 
 		return false;
 	}
 
-	//@link https://github.com/wpcraft-ru/wooms/issues/177
-	$url = str_replace('product_id', 'product.id', $url);
-	$url = str_replace('store_id', 'store.id', $url);
-	$url = str_replace('consignment_id', 'consignment.id', $url);
-	$url = str_replace('variant_id', 'variant.id', $url);
-	$url = str_replace('productFolder_id', 'productFolder.id', $url);
-
 	if (! empty($data) && 'GET' == $type) {
 		$type = 'POST';
 	}
@@ -161,22 +164,7 @@ function request($path = '', $data = array(), $type = 'GET', $require_http_ok = 
 		$data = json_encode($data);
 	}
 
-	$args = array(
-		'method' => $type,
-		'timeout' => 45,
-		'redirection' => 0,
-		'reject_unsafe_urls' => true,
-		'sslverify' => true,
-		'headers' => array(
-			"Content-Type" => 'application/json;charset=utf-8',
-			"Accept-Encoding" => "gzip",
-			'Authorization' => 'Basic '.
-				base64_encode(get_option('woomss_login').':'.get_option('woomss_pass')),
-		),
-		'body' => $data,
-	);
-
-	$request = MoySkladApiRequest::request($url, $args);
+	$request = MoySkladApiRequest::request($url, MoySkladApiRequest::arguments($type, $data));
 	if (is_wp_error($request)) {
 		IntegrationDiagnostics::record_api_response($url, $request);
 		do_action(
@@ -218,6 +206,10 @@ function request($path = '', $data = array(), $type = 'GET', $require_http_ok = 
 		return false;
 	}
 
+	// Associative decode maps an empty JSON object to the same value as an empty list.
+	if ($require_http_ok && isset($response['rows']) && !is_array(json_decode($request['body'])->rows ?? null)) {
+		return false;
+	}
 	return $response;
 }
 
