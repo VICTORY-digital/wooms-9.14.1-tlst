@@ -189,7 +189,9 @@ it('sold_before_save_is_not_overwritten', function (string $moment): void {
     $s->run();
     expect($s->stock($sold))->toBe(7);
     expect($s->stock($first))->toBe(8);
-    expect($s->markers())->toBe(1);
+    expect($s->markers())->toBe(0);
+    expect(count($s->gets))->toBe(1);
+    expect($s->issues)->toBe([]);
 })->with(['request', 'save']);
 
 it('two_handlers_write_once', function (): void {
@@ -392,4 +394,42 @@ it('exhausted_positions_do_not_stall_the_queue', function (): void {
     $due = time();
     $s->run([['count' => 0, 'retry_at' => $due]]);
     expect($s->stock($fresh))->toBe(9);
+});
+
+it('sold_while_waiting_is_not_restored', function (string $failure): void {
+    $s = $this->stock;
+    $sold = $s->product(1, 1);
+    $other = $s->product();
+    $journal = [];
+    $s->hook('woocommerce_logger_log_message', static function ($message) use (&$journal) { return $journal[] = $message; });
+    ProductStocks::update_variation(wc_get_product($sold), [])->save();
+    $s->mark($other);
+    $uuid = $s->uuid($sold);
+    $s->answer = static fn ($rows, $call) => 'http' === $failure && $call < 3 ? [502, []]
+        : [200, ['rows' => array_values(array_filter($rows, static fn ($row) => $call > 2 || $row['id'] !== $uuid))]];
+    $s->run();
+    $s->sell($sold);
+    // Второй сбой: после него остаток сравнивается по-прежнему с первым взятием.
+    for ($i = 0; $i < 2; $i++) {
+        $s->warp();
+        $s->chain();
+    }
+    expect([$s->stock($sold), wc_get_product($sold)->get_stock_status()])->toBe([0, 'outofstock']);
+    expect($s->stock($other))->toBe(9);
+    expect([$s->markers(), $s->pending(), $s->issues])->toBe([0, [], []]);
+    expect(implode("\n", $journal))->toContain("#$sold изменился на сайте");
+    // Следующий импорт позицию снова обновляет.
+    $s->ms[$uuid] = 4;
+    ProductStocks::update_variation(wc_get_product($sold), [])->save();
+    $s->run();
+    expect($s->stock($sold))->toBe(4);
+})->with(['http', 'missing row']);
+
+it('draft_does_not_loop_the_queue', function (): void {
+    $s = $this->stock;
+    $id = $s->product();
+    $s->mark($id);
+    wp_update_post(['ID' => $id, 'post_status' => 'draft']);
+    expect($s->run())->toBe(1);
+    expect($s->pending())->toBe([]);
 });

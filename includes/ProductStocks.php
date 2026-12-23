@@ -76,7 +76,7 @@ class ProductStocks {
 	}
 
 
-	/** Метка очереди: срок в unix-секундах, номер попытки и версия. */
+	/** Метка очереди: срок в unix-секундах, номер попытки, версия; у взятой — ещё остаток сайта при первом взятии. */
 	public static function new_marker( $due = null, $attempt = 0 ) {
 		return ( $due ?? time() ) . '|' . $attempt . '|' . wp_generate_uuid4();
 	}
@@ -123,15 +123,17 @@ class ProductStocks {
 	private static function claim( $ids ) {
 		$claims = [];
 		foreach ( self::site_rows( $ids ) as $id => $site ) {
-			$attempt = (int) ( explode( '|', (string) $site->marker )[1] ?? 0 );
+			$parts = explode( '|', (string) $site->marker );
+			$attempt = (int) ( $parts[1] ?? 0 );
+			$stock = $parts[3] ?? (string) $site->stock;
 			if ( $attempt >= count( self::PAUSES ) || ! $site->uuid ) {
 				// Прошлую попытку оборвали либо запрашивать нечего.
 				self::mark_failed( $id, $site->marker );
 				continue;
 			}
-			$marker = self::new_marker( time() + self::PAUSES[ $attempt ], $attempt + 1 );
+			$marker = self::new_marker( time() + self::PAUSES[ $attempt ], $attempt + 1 ) . '|' . $stock;
 			if ( self::change_marker( $id, $site->marker, [ 'meta_value' => $marker ] ) ) {
-				$claims[ $id ] = [ 'uuid' => $site->uuid, 'marker' => $marker, 'attempt' => $attempt + 1, 'stock' => (string) $site->stock ];
+				$claims[ $id ] = [ 'uuid' => $site->uuid, 'marker' => $marker, 'attempt' => $attempt + 1, 'stock' => $stock ];
 			}
 		}
 		return $claims;
@@ -154,7 +156,7 @@ class ProductStocks {
 		self::change_marker( $id, $marker, [ 'meta_key' => self::FAILED, 'meta_value' => time() ] );
 	}
 
-	/** Записывает взятую позицию. true — остаток записан и метка снята. */
+	/** Записывает взятую позицию. true — метка снята, повтор не нужен. */
 	private static function save_claimed( $id, $row, $claim ) {
 		$released = false;
 		$release = static function ( $saving = null ) use ( &$released, $id, $claim ) {
@@ -175,7 +177,11 @@ class ProductStocks {
 				return false;
 			}
 			if ( get_post_meta( $id, '_stock', true ) !== $claim['stock'] ) {
-				return false;
+				// Продажа или правка после первого взятия: МойСклад может о ней ещё не знать.
+				$release();
+				$message = "Остатки: #$id изменился на сайте, пока ждали МойСклад. Не записан, обновит следующий импорт.";
+				IntegrationDiagnostics::stock_issue( 'api_stock_retry', $message, false );
+				return true;
 			}
 			$product = self::prepare( $product, $row );
 			$dirty = true === $product->get_manage_stock() && array_key_exists( 'stock_quantity', $product->get_changes() );

@@ -106,6 +106,53 @@ it('api_failure_midway_is_reread', function (bool $recovers): void {
     }
 })->with(['read again' => true, 'still down' => false]);
 
+it('unread_then_mismatched_is_not_verified', function (): void {
+    $s = $this->stock;
+    $id = $s->product(3, 0, ['simple' => true]);
+    $s->answer = static fn ($rows, $call) => 1 === $call ? [502, []] : [200, ['rows' => $rows]];
+    StockReconciliation::tick($this->start);
+    ($this->next)();
+    expect(array_column($s->issues, 'code'))->toBe(['api_stock_incomplete']);
+    expect($s->issues[0]['message'])->toBe("Остатки: проверено 0 из 1. Не проверено: 1. #$id (сайт 3, МойСклад 0)");
+});
+
+it('waits_for_the_hider', function (): void {
+    $s = $this->stock;
+    $id = $s->product(3, null);
+    StockReconciliation::tick($this->start);
+    $hider = as_schedule_single_action(time() + 60, 'wooms_cron_variations_hiding', [], 'WooMS');
+    ($this->next)();
+    expect(count($s->gets))->toBe(1);
+    // Скрыватель обнулил убранную из МойСклад позицию.
+    ActionScheduler::store()->delete_action($hider);
+    $product = wc_get_product($id);
+    $product->set_stock_quantity(0);
+    $product->save();
+    ($this->next)(10860);
+    expect(count($s->gets))->toBe(2);
+    expect($s->issues)->toBe([]);
+});
+
+it('late_first_reading_still_waits_four_hours', function (): void {
+    $s = $this->stock;
+    $s->product(3, 5);
+    $busy = as_schedule_single_action(time() + 600, 'wooms_products_walker', [], 'WooMS');
+    StockReconciliation::tick($this->start);
+    ActionScheduler::store()->delete_action($busy);
+    $first = $this->start + 7 * 3600;
+    StockReconciliation::tick($first);
+    StockReconciliation::tick($first + 60);
+    StockReconciliation::tick($first + 14399);
+    expect(count($s->gets))->toBe(1);
+    // Обычный импорт в этот миг — ещё не восемь часов ожидания.
+    $busy = as_schedule_single_action(time() + 600, 'wooms_products_walker', [], 'WooMS');
+    StockReconciliation::tick($first + 14400);
+    expect($s->issues)->toBe([]);
+    ActionScheduler::store()->delete_action($busy);
+    StockReconciliation::tick($first + 14460);
+    expect(count($s->signals('api_stock_mismatch')))->toBe(1);
+});
+
 it('sql_failure_is_reported', function (string $broken): void {
     global $wpdb;
     $s = $this->stock;

@@ -69,7 +69,7 @@ final class StockFixture
     {
         global $wpdb;
         $wpdb->query("DELETE FROM $wpdb->postmeta WHERE meta_key IN ('wooms_assortment_sync','wooms_stock_failed')");
-        foreach ([self::HOOK, 'wooms_products_walker', 'wooms_variables_walker_batch'] as $hook) {
+        foreach ([self::HOOK, 'wooms_products_walker', 'wooms_variables_walker_batch', 'wooms_cron_variations_hiding'] as $hook) {
             foreach (as_get_scheduled_actions(['hook' => $hook, 'per_page' => -1], 'ids') as $id) ActionScheduler::store()->delete_action($id);
         }
         wp_cache_flush();
@@ -195,7 +195,7 @@ final class StockFixture
     public function warp(): void
     {
         global $wpdb;
-        $wpdb->query("UPDATE $wpdb->postmeta SET meta_value=CONCAT('1|',SUBSTRING_INDEX(meta_value,'|',-2)) WHERE meta_key='wooms_assortment_sync' AND meta_value LIKE '%|%'");
+        $wpdb->query("UPDATE $wpdb->postmeta SET meta_value=CONCAT('1',SUBSTRING(meta_value,LOCATE('|',meta_value))) WHERE meta_key='wooms_assortment_sync' AND meta_value LIKE '%|%'");
         foreach ($this->pending() as $id) {
             $args = ActionScheduler::store()->fetch_action($id)->get_args();
             ActionScheduler::store()->delete_action($id);

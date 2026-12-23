@@ -26,7 +26,7 @@ final class StockReconciliation {
 				return;
 			}
 			$state = [ 'date' => $today, 'open' => true, 'since' => $now ];
-			self::store( $state );
+			update_option( self::STATE, $state, false );
 		}
 		try {
 			self::advance( $state, $now );
@@ -45,7 +45,8 @@ final class StockReconciliation {
 		if ( isset( $state['left'] ) && $age < 4 * HOUR_IN_SECONDS && in_array( $run, [ '', $state['run'] ], true ) ) {
 			return;
 		}
-		foreach ( [ Products\HOOK_NAME, ProductVariable::$walker_hook_name, ProductStocks::$walker_hook_name ] as $hook ) {
+		$queues = [ Products\HOOK_NAME, ProductVariable::$walker_hook_name, ProductStocks::$walker_hook_name, 'wooms_cron_variations_hiding' ];
+		foreach ( $queues as $hook ) {
 			if ( ! as_has_scheduled_action( $hook, null, 'WooMS' ) ) {
 				continue;
 			}
@@ -56,23 +57,18 @@ final class StockReconciliation {
 		}
 		$first = ! isset( $state['left'] );
 		if ( $first ) {
-			$state = [ 'left' => self::catalog(), 'diff' => [], 'run' => $run ] + $state;
+			// Отсюда идёт отсчёт второго чтения: первое могло долго ждать очередь.
+			$state = [ 'left' => self::catalog(), 'diff' => [], 'run' => $run, 'since' => $now ] + $state;
 			$state['total'] = count( $state['left'] );
 			// Обрыв чтения не начнёт его заново: всё останется непрочитанным.
-			self::store( $state );
+			update_option( self::STATE, $state, false );
 		}
 		[ $diff, $unread ] = self::compare( $state['left'] );
 		$confirmed = array_intersect_key( $diff, $state['diff'] );
 		$state['open'] = $first && ( $diff || $unread );
-		self::store( [ 'left' => array_intersect_key( $state['left'], $diff + $unread ), 'diff' => $diff ] + $state );
+		update_option( self::STATE, [ 'left' => array_intersect_key( $state['left'], $diff + $unread ), 'diff' => $diff ] + $state, false );
 		if ( ! $state['open'] ) {
 			self::report( $state['total'], $confirmed, $unread + array_diff_key( $diff, $confirmed ) );
-		}
-	}
-
-	private static function store( $state ) {
-		if ( ! update_option( self::STATE, $state, false ) && get_option( self::STATE ) !== $state ) {
-			throw new \RuntimeException( 'wooms_stock_state_failed' );
 		}
 	}
 
@@ -85,11 +81,7 @@ final class StockReconciliation {
 			throw new \RuntimeException( 'wooms_stock_read_failed' );
 		}
 		$sites = array_filter( $ids ? ProductStocks::site_rows( $ids ) : [], static fn( $site ) => in_array( $site->parent_status, [ null, 'publish' ], true ) );
-		$links = array_column( $sites, 'uuid', 'ID' );
-		$linked = array_filter( $links );
-		$message = sprintf( 'Сверка остатков: позиций %d, без связи с МойСклад %d.', count( $links ), count( $links ) - count( $linked ) );
-		wc_get_logger()->info( $message, [ 'source' => IntegrationDiagnostics::LOG_SOURCE ] );
-		return $linked;
+		return array_filter( array_column( $sites, 'uuid', 'ID' ) );
 	}
 
 	/** @return array [ расхождения id => [сайт, МойСклад, продаётся нулевой], непрочитанные id => true ] */
