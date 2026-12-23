@@ -103,6 +103,7 @@ class Helper {
 		$store = \ActionScheduler::store();
 		$data = $store->query_actions([
 		  'hook' => $hook,
+		  'status' => 'complete',
 		  'orderby' => 'date',
 		  'order' => 'DESC',
 		]);

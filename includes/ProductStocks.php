@@ -27,6 +27,9 @@ class ProductStocks {
 	 */
 	public static $state_transient_key = 'wooms_assortmen_state';
 
+	private const PAUSES = [ 300, 900, 1800, 1800 ];
+	private const FAILED = 'wooms_stock_failed';
+
 	public static function init() {
 
 		/**
@@ -73,75 +76,256 @@ class ProductStocks {
 	}
 
 
-	public static function batch_handler( $state = [] ) {
-		if ( empty( $state ) ) {
-			$state = [
-				'count' => 0
-			];
-		}
+	/** Метка очереди: срок в unix-секундах, номер попытки и версия. */
+	public static function new_marker( $due = null, $attempt = 0 ) {
+		return ( $due ?? time() ) . '|' . $attempt . '|' . wp_generate_uuid4();
+	}
 
-		$args = array(
+	public static function batch_handler( $state = [] ) {
+		$ids = get_posts( [
 			'post_type' => [ 'product', 'product_variation' ],
 			'numberposts' => 20,
-			'meta_query' => array(
-				array(
-					'key' => self::$walker_hook_name,
-					'compare' => 'EXISTS',
-				),
-			),
+			'fields' => 'ids',
+			'meta_query' => [ [ 'key' => self::$walker_hook_name, 'value' => time(), 'compare' => '<=', 'type' => 'NUMERIC' ] ],
 			'no_found_rows' => true,
 			'update_post_term_cache' => false,
 			'update_post_meta_cache' => false,
 			'cache_results' => false,
-		);
+		] );
+		$claims = $ids ? self::claim( $ids ) : [];
+		if ( ! $claims ) {
+			return self::finish_pass();
+		}
+		// Порядок записи меняется с каждой попыткой: фатал на одной позиции не держит её соседей.
+		if ( 0 === reset( $claims )['attempt'] % 2 ) {
+			$claims = array_reverse( $claims, true );
+		}
+		$rows = self::fetch_rows( array_column( $claims, 'uuid' ) ) ?? [];
+		$left = [];
+		foreach ( $claims as $id => $claim ) {
+			$row = $rows[ $claim['uuid'] ] ?? null;
+			if ( $row && self::save_claimed( $id, $row, $claim ) ) {
+				continue;
+			}
+			$left[] = "#$id ({$claim['attempt']})";
+			if ( $claim['attempt'] >= count( self::PAUSES ) ) {
+				self::mark_failed( $id, $claim['marker'] );
+			}
+		}
+		if ( $left ) {
+			$message = sprintf( 'Остатки: не записано %d из %d, позиция (попытка): %s.', count( $left ), count( $claims ), implode( ', ', $left ) );
+			IntegrationDiagnostics::stock_issue( 'api_stock_retry', $message, false );
+		}
+		return self::schedule( time(), [ 'count' => ( $state['count'] ?? 0 ) + count( $rows ) ] );
+	}
 
-		$products = get_posts( $args );
+	/** Берёт позиции до запроса: следующая попытка и срок аренды пишутся в метку. */
+	private static function claim( $ids ) {
+		$claims = [];
+		foreach ( self::site_rows( $ids ) as $id => $site ) {
+			$attempt = (int) ( explode( '|', (string) $site->marker )[1] ?? 0 );
+			if ( $attempt >= count( self::PAUSES ) || ! $site->uuid ) {
+				// Прошлую попытку оборвали либо запрашивать нечего.
+				self::mark_failed( $id, $site->marker );
+				continue;
+			}
+			$marker = self::new_marker( time() + self::PAUSES[ $attempt ], $attempt + 1 );
+			if ( self::change_marker( $id, $site->marker, [ 'meta_value' => $marker ] ) ) {
+				$claims[ $id ] = [ 'uuid' => $site->uuid, 'marker' => $marker, 'attempt' => $attempt + 1, 'stock' => (string) $site->stock ];
+			}
+		}
+		return $claims;
+	}
 
-		if ( empty( $products ) ) {
+	/** Меняет или снимает метку, только если её никто не сменил. Вернёт 0, если уже сменили. */
+	private static function change_marker( $id, $marker, $new = [] ) {
+		global $wpdb;
+		$where = [ 'post_id' => $id, 'meta_key' => self::$walker_hook_name, 'meta_value' => $marker ];
+		$done = $new ? $wpdb->update( $wpdb->postmeta, $new, $where ) : $wpdb->delete( $wpdb->postmeta, $where );
+		wp_cache_delete( $id, 'post_meta' );
+		if ( false === $done ) {
+			throw new \RuntimeException( 'wooms_stock_marker_failed' );
+		}
+		return $done;
+	}
+
+	/** Метка исчерпанной позиции становится записью о неудаче: импорт и обрыв задания её не теряют. */
+	private static function mark_failed( $id, $marker ) {
+		self::change_marker( $id, $marker, [ 'meta_key' => self::FAILED, 'meta_value' => time() ] );
+	}
+
+	/** Записывает взятую позицию. true — остаток записан и метка снята. */
+	private static function save_claimed( $id, $row, $claim ) {
+		$released = false;
+		$release = static function ( $saving = null ) use ( &$released, $id, $claim ) {
+			if ( $released || ( $saving && $saving->get_id() !== $id ) ) {
+				return;
+			}
+			$released = true;
+			self::change_marker( $id, $claim['marker'] );
+		};
+		// Метка снимается сразу после записи остатка, раньше чужих обработчиков.
+		add_action( 'woocommerce_variation_set_stock', $release, PHP_INT_MIN );
+		add_action( 'woocommerce_product_set_stock', $release, PHP_INT_MIN );
+		try {
+			// Пока ждали ответ и писали соседей, другой процесс мог изменить остаток или метку.
+			wp_cache_delete( $id, 'post_meta' );
+			$product = wc_get_product( $id );
+			if ( ! $product || get_post_meta( $id, self::$walker_hook_name, true ) !== $claim['marker'] ) {
+				return false;
+			}
+			if ( get_post_meta( $id, '_stock', true ) !== $claim['stock'] ) {
+				return false;
+			}
+			$product = self::prepare( $product, $row );
+			$dirty = true === $product->get_manage_stock() && array_key_exists( 'stock_quantity', $product->get_changes() );
+			$product->save();
+			if ( ! $dirty ) {
+				$release();
+			}
+		} catch ( \Throwable $error ) {
+			$message = sprintf( 'Остатки: ошибка сохранения #%d, попытка %d (%s).', $id, $claim['attempt'], get_class( $error ) );
+			IntegrationDiagnostics::stock_issue( 'api_stock_save_failed', $message, false );
+			if ( $released ) {
+				add_post_meta( $id, self::FAILED, time() );
+			}
+		} finally {
+			remove_action( 'woocommerce_variation_set_stock', $release, PHP_INT_MIN );
+			remove_action( 'woocommerce_product_set_stock', $release, PHP_INT_MIN );
+		}
+		return $released;
+	}
+
+	/** Общая подготовка товара по строке МойСклад. */
+	private static function prepare( $product, $row ) {
+		$product = self::update_stock( $product, $row );
+
+		$product->update_meta_data( 'wooms_assortment_data', self::get_stock_data_log( $row, $product->get_id() ) );
+
+		/**
+		 * manage stock save
+		 *
+		 * issue https://github.com/wpcraft-ru/wooms/issues/287
+		 */
+		return apply_filters( 'wooms_stock_product_save', $product, $row );
+	}
+
+	/** Созревших меток нет: сообщает об исчерпанных и ставит задание на ближайший срок. */
+	private static function finish_pass() {
+		global $wpdb;
+		$next = $wpdb->get_row( $wpdb->prepare(
+			"SELECT MIN(CAST(m.meta_value AS SIGNED)) due, SUM(m.meta_value REGEXP '^[0-9]+[|][1-9]') retried
+			FROM $wpdb->postmeta m
+			JOIN $wpdb->posts p ON p.ID = m.post_id AND p.post_status = 'publish' AND p.post_type IN ('product','product_variation')
+			WHERE m.meta_key = %s",
+			self::$walker_hook_name
+		) );
+		$failed = $wpdb->get_results( $wpdb->prepare(
+			"SELECT meta_id, post_id, meta_value FROM $wpdb->postmeta WHERE meta_key = %s ORDER BY meta_id",
+			self::FAILED
+		) );
+		if ( $wpdb->last_error || ! $next ) {
+			throw new \RuntimeException( 'wooms_stock_read_failed' );
+		}
+		// Сроки пакетов расходятся. Ждём взятые повторно, но не дольше часа: импорт может без конца ставить новые метки.
+		if ( $failed && ( ! $next->retried || (int) $failed[0]->meta_value <= time() - HOUR_IN_SECONDS ) ) {
+			self::report_failed( $failed );
+		}
+		if ( ! $next->due ) {
 			return false;
 		}
+		$due = max( time(), (int) $next->due );
+		$retry = [ 'count' => 0, 'retry_at' => $due ];
+		// Выполняемое задание не считается: у него могут быть те же аргументы.
+		$same = [ 'hook' => self::$walker_hook_name, 'args' => [ $retry ], 'group' => 'WooMS', 'status' => 'pending' ];
+		return as_get_scheduled_actions( $same, 'ids' ) ?: self::schedule( $due, $retry );
+	}
 
-		$filters_by_id = [];
-		foreach ( $products as $product ) {
-			$filters_by_id[] = 'id=' . get_post_meta( $product->ID, 'wooms_id', true );
-			delete_post_meta( $product->ID, self::$walker_hook_name );
+	private static function report_failed( $failed ) {
+		global $wpdb;
+		$records = implode( ',', array_column( $failed, 'meta_id' ) );
+		// Кто удалил записи, тот и сообщает.
+		if ( ! $wpdb->query( "DELETE FROM $wpdb->postmeta WHERE meta_id IN ($records)" ) ) {
+			return;
 		}
+		$ids = array_unique( array_column( $failed, 'post_id' ) );
+		$list = implode( ', #', array_slice( $ids, 0, 10 ) ) . ( count( $ids ) > 10 ? '…' : '' );
+		$message = sprintf( 'Остатки: сбой у %d позиций (#%s). Обновит следующий импорт.', count( $ids ), $list );
+		IntegrationDiagnostics::stock_issue( 'api_stock_sync_failed', $message );
+	}
 
-		$filters = [
-			implode( ';', $filters_by_id )
-		];
+	/** Задание оборвано: один отложенный запуск. Подряд — не больше числа попыток, чтобы исчерпанная метка успела стать сигналом. */
+	public static function resume( $state ) {
+		$crash = (int) ( $state['crash'] ?? 0 ) + 1;
+		return $crash <= count( self::PAUSES ) && self::restart( time() + 300, [ 'count' => 0, 'crash' => $crash ] );
+	}
 
-		$url = 'https://api.moysklad.ru/api/remap/1.2/entity/assortment';
+	/** Ставит задание, если нет выполняемого или более раннего. */
+	private static function restart( $when, $state ) {
+		$next = as_next_scheduled_action( self::$walker_hook_name );
+		return true === $next || ( $next && $next <= $when ) || self::schedule( $when, $state );
+	}
 
-		$filters = apply_filters( 'wooms_assortment_sync_filters', $filters );
+	private static function schedule( $when, $state ) {
+		$id = as_schedule_single_action( $when, self::$walker_hook_name, [ $state ], 'WooMS' );
+		if ( ! $id ) {
+			IntegrationDiagnostics::stock_issue( 'api_stock_action_failed', 'Остатки: не удалось поставить задание. Продолжит следующий импорт.' );
+		}
+		return $id;
+	}
 
-		$filters = implode( ';', $filters );
+	/** @return array|null строки с годным остатком по uuid; null — запрос сорван */
+	public static function fetch_rows( array $uuids ) {
+		$filters = apply_filters( 'wooms_assortment_sync_filters', [ 'id=' . implode( ';id=', $uuids ) ] );
+		$url = add_query_arg( 'filter', implode( ';', $filters ), 'https://api.moysklad.ru/api/remap/1.2/entity/assortment' );
 
-		$url = add_query_arg( 'filter', $filters, $url );
+		do_action( 'wooms_logger', __CLASS__, sprintf( 'Запрос на остатки %s', $url ) );
 
-		do_action(
-			'wooms_logger',
-			__CLASS__,
-			sprintf( 'Запрос на остатки %s', $url )
+		$data = IntegrationDiagnostics::stock_request( $url );
+		if ( ! is_array( $data['rows'] ?? null ) ) {
+			return null;
+		}
+		$rows = [];
+		foreach ( $data['rows'] as $row ) {
+			if ( null !== self::stock_from_row( $row ) ) {
+				$rows[ $row['id'] ] = $row;
+			}
+		}
+		return $rows;
+	}
+
+	/** Остаток для сайта по строке МойСклад; null — в строке нет числа. */
+	public static function stock_from_row( $row ) {
+		/**
+		 * Поле по которому берем остаток?
+		 * quantity = это доступные остатки за вычетом резервов
+		 * stock = это все остатки без учёта резерва
+		 */
+		$stock = $row[ get_config( 'stock_and_reserve' ) ? 'quantity' : 'stock' ] ?? null;
+		return is_numeric( $stock ) ? max( 0, (int) $stock ) : null;
+	}
+
+	/** Связь с МойСклад, остаток, статус и метка позиций одним запросом. */
+	public static function site_rows( array $ids ) {
+		global $wpdb;
+		$in = implode( ',', array_map( 'intval', $ids ) );
+		$rows = $wpdb->get_results(
+			"SELECT p.ID, MAX(parent.post_status) parent_status,
+				MAX(IF(m.meta_key='wooms_id',m.meta_value,NULL)) uuid,
+				MAX(IF(m.meta_key='_stock',m.meta_value,NULL)) stock,
+				MAX(IF(m.meta_key='_stock_status',m.meta_value,NULL)) stock_status,
+				MAX(IF(m.meta_key='wooms_assortment_sync',m.meta_value,NULL)) marker
+			FROM $wpdb->posts p
+			JOIN $wpdb->postmeta m ON m.post_id=p.ID AND m.meta_key IN ('wooms_id','_stock','_stock_status','wooms_assortment_sync')
+			LEFT JOIN $wpdb->posts parent ON parent.ID=p.post_parent
+			WHERE p.ID IN ($in)
+			GROUP BY p.ID",
+			OBJECT_K
 		);
-
-		$data = request( $url );
-
-		// var_dump($data); exit;
-
-		if ( empty( $data['rows'] ) ) {
-			return false;
+		if ( $wpdb->last_error ) {
+			throw new \RuntimeException( 'wooms_stock_read_failed' );
 		}
-
-		$ids = self::process_rows( $data['rows'] );
-		if ( $ids ) {
-			$state['last_ids'] = $ids;
-		}
-
-		$state['count'] += count( $data['rows'] );
-
-		return as_schedule_single_action( time(), self::$walker_hook_name, [ $state ], 'WooMS' );
-
+		return $rows;
 	}
 
 	public static function process_rows( $rows ) {
@@ -159,20 +343,7 @@ class ProductStocks {
 				continue;
 			}
 
-			$product = self::update_stock( $product, $row );
-
-			$product->update_meta_data( 'wooms_assortment_data', self::get_stock_data_log( $row, $product_id ) );
-
-
-			/**
-			 * manage stock save
-			 *
-			 * issue https://github.com/wpcraft-ru/wooms/issues/287
-			 */
-			$product = apply_filters( 'wooms_stock_product_save', $product, $row );
-
-
-			$ids[] = $product->save();
+			$ids[] = self::prepare( $product, $row )->save();
 		}
 
 		return $ids;
@@ -187,16 +358,7 @@ class ProductStocks {
 			return $product;
 		}
 
-		/**
-		 * Поле по которому берем остаток?
-		 * quantity = это доступные остатки за вычетом резервов
-		 * stock = это все остатки без учёта резерва
-		 */
-		if(get_config('stock_and_reserve')){
-			$stock = (int) $data_api['quantity'] ?? 0;
-		} else {
-			$stock = (int) $data_api['stock'] ?? 0;
-		}
+		$stock = self::stock_from_row( $data_api ) ?? 0;
 
 		if ( $stock > 0 ) {
 			$product->set_stock_quantity( $stock );
@@ -317,15 +479,9 @@ class ProductStocks {
 
 
 	public static function restart_after_batch() {
-		if ( ! self::is_enable() ) {
-			return;
+		if ( self::is_enable() ) {
+			self::restart( time(), [ 'count' => 0 ] );
 		}
-
-		if ( as_has_scheduled_action( self::$walker_hook_name ) ) {
-			return;
-		}
-
-		as_schedule_single_action( time(), self::$walker_hook_name, [], 'WooMS' );
 	}
 
 
@@ -445,7 +601,7 @@ class ProductStocks {
 	 */
 	public static function update_variation( \WC_Product_Variation $variation, $data_api ) {
 		if ( self::is_enable() ) {
-			$variation->update_meta_data( self::$walker_hook_name, 1 );
+			$variation->update_meta_data( self::$walker_hook_name, self::new_marker() );
 		} else {
 			$variation->set_catalog_visibility( 'visible' );
 			$variation->set_stock_status( 'instock' );
@@ -461,7 +617,7 @@ class ProductStocks {
 	 */
 	public static function update_product( $product, $data_api ) {
 		if ( self::is_enable() ) {
-			$product->update_meta_data( self::$walker_hook_name, 1 );
+			$product->update_meta_data( self::$walker_hook_name, self::new_marker() );
 
 		} else {
 			$product->set_catalog_visibility( 'visible' );

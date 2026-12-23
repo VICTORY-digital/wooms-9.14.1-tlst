@@ -16,6 +16,7 @@ final class IntegrationDiagnostics
     private static $catalog_http_reported = false;
     private static $page_retry_after;
     private static $webhook_read = false;
+    private static $stock_read = false;
     private static $webhook_http = array();
     private static $current_action_id = 0;
     private static $reported_actions = array();
@@ -156,6 +157,22 @@ final class IntegrationDiagnostics
         } finally {
             self::$webhook_read = false;
         }
+    }
+
+    /** Retries and the final result are reported by the stock worker itself: HTTP failures stay in the journal. */
+    public static function stock_request($url)
+    {
+        self::$stock_read = true;
+        try {
+            return request($url, [], 'GET', true);
+        } finally {
+            self::$stock_read = false;
+        }
+    }
+
+    public static function stock_issue($code, $message, $notify = true)
+    {
+        self::report($code, $message, [], $notify ? 'error' : 'warning', $notify);
     }
 
     private static function variation_context($state, $phase, $action_id)
@@ -399,7 +416,7 @@ final class IntegrationDiagnostics
             if ('WooMS' !== $action->get_group()) return;
             if (in_array($code, ['webhook_action_timed_out', 'webhook_action_shutdown'], true) &&
                 in_array($hook, array_merge(self::$webhook_hooks, ['wooms_products_walker', 'wooms_variables_walker_batch',
-                    'wooms_product_single_update_schedule', 'wooms_cron_variations_hiding', 'wooms_monitoring']), true)) {
+                    'wooms_product_single_update_schedule', 'wooms_cron_variations_hiding', 'wooms_monitoring', 'wooms_assortment_sync']), true)) {
                 if (!ImportRecovery::claim($action_id)) return;
                 if (in_array($hook, ['wooms_products_walker', 'wooms_variables_walker_batch'], true)) {
                     ImportRecovery::interrupted($action_id, $hook, $action->get_args()[0] ?? [], 'webhook_action_timed_out' === $code ? 'timeout' : 'shutdown',
@@ -417,6 +434,14 @@ final class IntegrationDiagnostics
             }
             if ('wooms_cron_variations_hiding' === $hook) {
                 self::hiding_failure(array('phase' => 'scheduler', 'action_id' => $action_id));
+                return;
+            }
+            if ('wooms_assortment_sync' === $hook) {
+                $retry = ProductStocks::resume($action->get_args()[0] ?? []);
+                // The site's own fatal observer reports a PHP shutdown.
+                $next = $retry ? 'Повтор в течение 5 минут.' : 'Продолжит следующий импорт.';
+                $text = sprintf('Остатки: задание #%d прервано. %s', $action_id, $next);
+                self::stock_issue('api_stock_action_failed', $text, 'webhook_action_shutdown' !== $code);
                 return;
             }
             if (!in_array($hook, self::$webhook_hooks, true)) {
@@ -483,6 +508,7 @@ final class IntegrationDiagnostics
     private static function report($code, $message, array $context, $level = 'error', $notify = true)
     {
         if (self::$reporting) { return; }
+        $notify = $notify && !self::$stock_read;
         if ($notify && self::$webhook_read && 'entity/customerorder' === ($context['api_resource'] ?? '')) {
             self::$webhook_http = $context + array('reason' => $code);
             $notify = false;
