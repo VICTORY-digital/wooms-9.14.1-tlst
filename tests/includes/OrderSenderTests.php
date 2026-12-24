@@ -682,7 +682,24 @@ it('ключ: syncId и externalCode равны, у заказа и контра
     }
 });
 
-it('мог попасть: фраза есть в итоге после потерянного ответа (401 и конец цепочки), нет без следа и для корзины', function () use ($make): void {
+/** Заказ не создан: ответ потерян, но МойСклад его не получил. */
+function os_unsent(int $id): void
+{
+    os_once('POST customerorder', 'connect');
+    os_pay($id);
+    $GLOBALS['os_plan'] = null;
+}
+
+function os_trash_all(): void
+{
+    os_state(function (&$state): void {
+        foreach ($state['orders'] as &$row) {
+            $row['trash'] = true;
+        }
+    });
+}
+
+it('мог попасть: фраза есть — потерян и 401 на поиске; потерян и конец цепочки; потерян, не найден и отказ на контрагенте; потерян и отменён', function () use ($make): void {
     $phrase = 'Заказ мог попасть в МойСклад: при отмене проверьте его и там.';
     $last = function (callable $scenario) use ($make): string {
         os_reset();
@@ -703,17 +720,132 @@ it('мог попасть: фраза есть в итоге после поте
         os_drain($id);
     }))->toContain($phrase);
     expect($last(function (int $id): void {
+        os_unsent($id);
+        os_state(function (&$state): void {
+            $state['agents'] = [];
+        });
+        $GLOBALS['os_plan'] = fn($k) => 'POST counterparty' === $k ? ['http', 412] : null;
+        os_tick($id);
+        expect(os_log('POST counterparty'))->toHaveCount(2);
+    }))->toContain($phrase);
+    expect($last(function (int $id): void {
+        os_lost($id);
+        os_order($id)->update_status('cancelled');
+        os_tick($id);
+    }))->toContain('но мог попасть в МойСклад');
+});
+
+it('мог попасть: фразы нет — 412 на POST заказа; товар без связи при новом контрагенте; потерян, не найден, POST 412; потерян только контрагент и отменён; корзина; без следа', function () use ($make): void {
+    $alerts = function (callable $scenario, bool $linked = true) use ($make): array {
+        os_reset();
+        $GLOBALS['os_plan'] = null;
+        $scenario($make($linked));
+        return os_alerts();
+    };
+    $none = fn(array $messages) => expect(implode("\n", $messages))->not->toContain('мог попасть');
+    $refuse = fn($k) => 'POST customerorder' === $k ? ['http', 412] : null;
+
+    $messages = $alerts(function (int $id) use ($refuse): void {
+        $GLOBALS['os_plan'] = $refuse;
+        os_pay($id);
+    });
+    expect($messages)->toHaveCount(1);
+    $none($messages);
+
+    $messages = $alerts(function (int $id): void {
+        os_pay($id);
+        expect(os_log('POST counterparty'))->toHaveCount(1);
+    }, false);
+    expect($messages)->toHaveCount(1);
+    $none($messages);
+
+    $messages = $alerts(function (int $id) use ($refuse): void {
+        os_unsent($id);
+        $GLOBALS['os_plan'] = $refuse;
+        os_tick($id);
+    });
+    expect($messages)->toHaveCount(1);
+    $none($messages);
+
+    $messages = $alerts(function (int $id): void {
+        os_once('POST counterparty', 'lost');
+        os_pay($id);
+        $GLOBALS['os_plan'] = null;
+        os_order($id)->update_status('cancelled');
+        os_tick($id);
+    });
+    expect($messages)->toBe([]);
+
+    $messages = $alerts(function (int $id): void {
+        os_lost($id);
+        os_trash_all();
+        os_tick($id);
+    });
+    expect($messages)->toHaveCount(1);
+    $none($messages);
+
+    $messages = $alerts(function (int $id): void {
         os_fail_all('connect');
         os_pay($id);
         os_drain($id);
-    }))->not->toContain('мог попасть');
-    expect($last(function (int $id): void {
-        os_lost($id);
-        os_state(function (&$state): void {
-            foreach ($state['orders'] as &$row) {
-                $row['trash'] = true;
-            }
-        });
-        os_tick($id);
-    }))->not->toContain('мог попасть');
+    });
+    expect($messages)->toHaveCount(1);
+    $none($messages);
+});
+
+it('после отказа 412 кнопка сначала ищет заказ и контрагента по ключу, потом создаёт', function (bool $nosync) use ($make): void {
+    $GLOBALS['os_nosync'] = $nosync;
+    $id = $make(true, ''); // Без email контрагент находится только по ключу.
+    $GLOBALS['os_plan'] = fn($k) => 'POST customerorder' === $k ? ['http', 412] : null;
+    os_pay($id);
+    $GLOBALS['os_plan'] = null;
+    $before = count(os_state()['log']);
+    os_admin();
+    os_expire();
+    expect(os_button($id))->toBe('ok');
+
+    $requests = array_slice(os_state()['log'], $before);
+    $kinds = array_column($requests, 'kind');
+    $post = array_search('POST customerorder', $kinds, true);
+    foreach (['GET customerorder', 'GET counterparty'] as $search) {
+        $found = array_filter(array_slice($requests, 0, $post), fn($row) => $row['kind'] === $search && false !== strpos($row['path'], 'externalCode='));
+        expect($found)->not->toBeEmpty();
+    }
+    expect(os_log('POST counterparty'))->toHaveCount(1);
+    expect(os_state()['agents'])->toHaveCount(1);
+    expect(os_state()['orders'])->toHaveCount(1);
+    expect(os_linked($id))->toBeTrue();
+})->with($modes);
+
+it('429 и 408 на POST заказа: одно задание, сообщений нет, повтор передаёт', function (int $status) use ($make): void {
+    $id = $make();
+    $GLOBALS['os_plan'] = fn($k) => 'POST customerorder' === $k ? ['http', $status] : null;
+    os_pay($id);
+    expect(os_pending($id))->toHaveCount(1);
+    expect(os_alerts())->toBe([]);
+
+    $GLOBALS['os_plan'] = null;
+    os_tick($id);
+    expect(os_state()['orders'])->toHaveCount(1);
+    expect(os_linked($id))->toBeTrue();
+})->with([429, 408]);
+
+it('ошибка PHP в журнале: класс, файл, строка, номер заказа, без текста', function () use ($make): void {
+    $id = $make();
+    $line = 0;
+    $break = function () use (&$line) {
+        $line = __LINE__ + 1;
+        throw new TypeError('покупатель Зинаида 79991234567');
+    };
+    add_filter('wooms_order_data', $break, 40);
+    try {
+        os_pay($id);
+    } finally {
+        remove_filter('wooms_order_data', $break, 40);
+    }
+
+    $file = 'wp-content/plugins/wooms-tlst/tests/includes/OrderSenderTests.php';
+    expect(array_values(os_state()['journal']))->toContain(['order_id' => $id, 'message' => "Отправка заказа: TypeError, $file:$line"]);
+    expect(json_encode(os_state()['journal'], JSON_UNESCAPED_UNICODE))->not->toContain('Зинаида');
+    expect(os_pending($id))->toHaveCount(1);
 });

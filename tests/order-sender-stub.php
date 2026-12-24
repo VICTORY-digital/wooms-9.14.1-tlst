@@ -161,7 +161,7 @@ namespace {
         if (($context['source'] ?? '') === WooMS\IntegrationDiagnostics::LOG_SOURCE) {
             os_state(function (&$state) use ($message, $context) {
                 // Фильтр зовётся по разу на каждый обработчик журнала.
-                $state['journal'][$context['event_id']] = ['order_id' => $context['order_id'] ?? null, 'message' => $message];
+                $state['journal'][$context['event_id'] ?? md5($message)] = ['order_id' => $context['order_id'] ?? null, 'message' => $message];
             });
         }
         return $message;

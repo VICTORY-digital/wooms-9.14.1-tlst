@@ -10,8 +10,10 @@ final class OrderSender
     const HOOK = 'wooms_order_send_retry';
     /** Причина последнего отказа. */
     const ERROR = '_wooms_send_error';
-    /** След: запрос на создание уходил, в значении — отпечаток позиций. Пишется до запроса, поэтому переживает убитый процесс. */
+    /** След: запрос на создание уходил. Пишется до запроса, поэтому переживает убитый процесс. При любом значении перед созданием ищем. */
     const TRACE = '_wooms_send_trace';
+    /** Значение следа, когда заказа в МойСклад нет: создавали только контрагента или на заказ пришёл отказ. Иначе — отпечаток позиций. */
+    private const NO_ORDER = 'no_order';
     /** Паузы до попыток 1–5 и до закрывающего задания. Каждая длиннее аренды (300 с): прошлый запрос уже завершён. */
     private const PAUSES = [360, 900, 1800, 3600, 7200, 360];
     /** Предел попытки внутри оформления и по кнопке; с меньшим остатком, чем MIN_POST, ничего не создаём. Секунды. */
@@ -74,7 +76,11 @@ final class OrderSender
         } catch (\Throwable $error) {
             $known = $error instanceof OrderSendError;
             if (!$known) {
-                wc_get_logger()->error('Отправка заказа: ' . get_class($error), ['source' => IntegrationDiagnostics::LOG_SOURCE, 'order_id' => $id]);
+                $place = get_class($error) . ', ' . str_replace(ABSPATH, '', $error->getFile()) . ':' . $error->getLine();
+                wc_get_logger()->error("Отправка заказа: $place", ['source' => IntegrationDiagnostics::LOG_SOURCE, 'order_id' => $id]);
+            }
+            if ('customerorder' === self::$posted && $known && !$error->getCode()) {
+                self::store($order, self::TRACE, self::NO_ORDER);
             }
             $retry = $planned && (!$known || $error->getCode());
             if (!$retry) {
@@ -141,8 +147,8 @@ final class OrderSender
         if ((self::$deadline && self::$deadline - microtime(true) < self::MIN_POST) || true !== self::$lock->renew()) {
             throw new OrderSendError('network', 1);
         }
-        self::store($order, self::TRACE, self::fingerprint($order));
-        self::$posted = true;
+        self::store($order, self::TRACE, 'customerorder' === $entity ? self::fingerprint($order) : (self::meta($order, self::TRACE) ?: self::NO_ORDER));
+        self::$posted = $entity;
         return self::call("entity/$entity", $data, 'POST');
     }
 
@@ -172,7 +178,7 @@ final class OrderSender
     public static function retry($order_id, $attempt)
     {
         $order = wc_get_order($order_id);
-        if (!$order || self::meta($order, 'wooms_id') || (!$order->is_paid() && !self::meta($order, self::TRACE))) {
+        if (!$order || self::meta($order, 'wooms_id') || (!$order->is_paid() && !self::maybe_created($order))) {
             return;
         }
         if (!$order->is_paid()) {
@@ -190,12 +196,18 @@ final class OrderSender
         self::store($order, self::ERROR, $reason);
         [$text, $action] = self::text($reason);
         $next = $retry ? 'Будет повтор.' : "$action Вручную не создавайте: выйдет двойник.";
-        if (!$retry && 'deleted' !== $reason && self::meta($order, self::TRACE)) {
+        if (!$retry && 'deleted' !== $reason && self::maybe_created($order)) {
             $next .= ' Заказ мог попасть в МойСклад: при отмене проверьте его и там.'; // Заданий больше нет, отмену никто не заметит.
         }
         // До последней попытки — только в журнал.
         IntegrationDiagnostics::order_issue($order->get_id(), "Заказ не передан в МойСклад: $text. $next", 'api_order_not_sent_', !$retry);
         return false;
+    }
+
+    /** Запрос на создание заказа уходил, и явного отказа на него не было. */
+    private static function maybe_created($order)
+    {
+        return !in_array(self::meta($order, self::TRACE), ['', self::NO_ORDER], true);
     }
 
     private static function text($reason)
