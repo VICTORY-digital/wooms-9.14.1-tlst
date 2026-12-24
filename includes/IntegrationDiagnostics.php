@@ -17,6 +17,7 @@ final class IntegrationDiagnostics
     private static $page_retry_after;
     private static $webhook_read = false;
     private static $stock_read = false;
+    private static $order_http;
     private static $webhook_http = array();
     private static $current_action_id = 0;
     private static $reported_actions = array();
@@ -168,6 +169,23 @@ final class IntegrationDiagnostics
         } finally {
             self::$stock_read = false;
         }
+    }
+
+    /** Итог сообщает отправка заказа одним сообщением: сбой запроса остаётся в журнале. @return array [ответ, сбой|false] */
+    public static function order_request($path, $data, $type)
+    {
+        self::$order_http = false;
+        try {
+            return array(request($path, $data, $type), self::$order_http);
+        } finally {
+            self::$order_http = null;
+        }
+    }
+
+    /** Код свой у каждого заказа: сообщения о разных заказах не сливаются. */
+    public static function order_issue($order_id, $message, $code = 'api_order_not_sent_', $notify = true)
+    {
+        self::report($code . $order_id, $message, array('order_id' => $order_id), $notify ? 'error' : 'warning', $notify);
     }
 
     public static function stock_issue($code, $message, $notify = true)
@@ -509,6 +527,10 @@ final class IntegrationDiagnostics
     {
         if (self::$reporting) { return; }
         $notify = $notify && !self::$stock_read;
+        if ($notify && null !== self::$order_http) {
+            self::$order_http = $context + array('reason' => $code);
+            $notify = false;
+        }
         if ($notify && self::$webhook_read && 'entity/customerorder' === ($context['api_resource'] ?? '')) {
             self::$webhook_http = $context + array('reason' => $code);
             $notify = false;

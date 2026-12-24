@@ -20,6 +20,9 @@ class OrderNumber
 
         add_action('admin_init', array(__CLASS__, 'add_settings'), 30);
         add_action('pre_get_posts', array(__CLASS__, 'search_by_number_from_moysklad'));
+        add_filter('woocommerce_order_table_search_query_meta_keys', static function ($keys) {
+            return self::is_enable() ? array_merge($keys, ['_order_number']) : $keys;
+        });
     }
 
     /**

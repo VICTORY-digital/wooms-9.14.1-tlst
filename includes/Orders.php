@@ -54,12 +54,6 @@ class Orders
         add_filter('wooms_order_data', [__CLASS__, 'add_agent_as_new'], 55, 3);
         add_filter('wooms_order_data', [__CLASS__, 'agent_update_data'], 55, 3);
 
-        add_action('add_meta_boxes', function () {
-            add_meta_box('metabox_order', 'МойСклад', array(__CLASS__, 'display_metabox'), 'shop_order', 'side', 'low');
-        });
-
-        add_action('wooms_order_metabox_controls', array(__CLASS__, 'add_controle_for_sync'));
-
         add_action('admin_init', array(__CLASS__, 'add_settings'), 12);
 
         add_action( 'woocommerce_order_item_meta_start', function () {
@@ -129,7 +123,7 @@ class Orders
          */
         if (empty($wooms_id)) {
 
-            $check = self::send_order($order_id, $order);
+            $check = OrderSender::send($order);
             if ($check) {
 
                 $order = wc_get_order($order_id);
@@ -138,12 +132,19 @@ class Orders
 
                 return true;
             } else {
+                // Метка фоновой досылки (автоотправка плагина): без снятия она повторяла бы отказ по кругу.
+                delete_post_meta($order_id, 'wooms_order_sync');
                 return false;
             }
         }
 
 		$api_path = 'entity/customerorder/' . $wooms_id;
         $data = request($api_path);
+        if (empty($data['id'])) {
+            // Без текущих данных заказа фильтры ниже завели бы второго контрагента.
+            return false;
+        }
+        unset($data['syncId'], $data['externalCode']); // Ключи задаются при создании; syncId в обновлении — ошибка 1047.
 
         /**
          * Preparation the data for update an existing order
@@ -304,21 +305,6 @@ class Orders
             return;
         }
 
-        //check for manual sync
-        if (!isset($_POST['wooms_order_sync'])) {
-            return;
-        }
-
-        if (empty($_POST['wooms_order_sync'])) {
-            delete_post_meta($post_id, 'wooms_order_sync');
-        } else {
-            update_post_meta($post_id, 'wooms_order_sync', 1);
-            self::order_update_to_moysklad($order_id);
-        }
-
-        delete_transient('wooms_order_timestamp_end');
-
-        // add_action('woocommerce_update_order', [__CLASS__, 'order_update']);
     }
 
 
@@ -407,7 +393,9 @@ class Orders
 
 
     /**
-     * Send order to moysklad.ru and mark the order as sended
+     * Создаёт заказ в МойСклад и записывает связь. Вызывать через OrderSender::send(): он держит аренду и повторы.
+     *
+     * @throws OrderSendError
      */
     public static function send_order($order_id, $order = [])
     {
@@ -423,22 +411,10 @@ class Orders
         if ($meta_organization = self::get_data_organization()) {
             $data["organization"] = $meta_organization;
         } else {
-            return false;
+            throw new OrderSendError('organization');
         }
 
         $data["description"] = self::get_order_note($order);
-
-        if (empty($data)) {
-            $order->update_meta_data('wooms_send_timestamp', date("Y-m-d H:i:s"));
-
-            do_action(
-                'wooms_logger_error',
-                __CLASS__,
-                sprintf('Ошибка подготовки данных по заказу %s', $order_id)
-            );
-
-            return false;
-        }
 
         /**
          * only for send order first time
@@ -450,24 +426,27 @@ class Orders
          */
         $data = apply_filters('wooms_order_data', $data, $order_id, $order);
 
-        $result = request('entity/customerorder', $data, 'POST');
-
-        if (empty($result['id']) || !isset($result['id']) || isset($result['errors'])) {
-            update_post_meta($order_id, 'wooms_send_timestamp', date("Y-m-d H:i:s"));
-            delete_post_meta( $order_id, 'wooms_order_sync' );
-
-            do_action(
-                'wooms_logger_error',
-                __CLASS__,
-                sprintf('Ошибка передачи заказа %s', $order_id),
-                $result
-            );
-
-            return false;
+        if (empty($data['positions'])) {
+            throw new OrderSendError('positions');
         }
 
+        $result = OrderSender::create('customerorder', $order, $data);
+
+        if (empty($result['id'])) {
+            throw new OrderSendError('network', 1);
+        }
+
+        return self::link_order($order, $result, $data);
+    }
+
+    /** Записывает в заказ связь и номер МойСклад. */
+    public static function link_order($order, $result, $data = [])
+    {
+        $order_id = $order->get_id();
         $order->update_meta_data('wooms_id', $result['id']);
         $order->delete_meta_data('wooms_order_sync');
+        $order->delete_meta_data(OrderSender::ERROR);
+        $order->delete_meta_data(OrderSender::TRACE);
 
         /**
          * issue https://github.com/wpcraft-ru/wooms/issues/319
@@ -633,7 +612,7 @@ class Orders
      */
     public static function get_data_organization()
     {
-        $data = request('entity/organization');
+        $data = OrderSender::call('entity/organization');
 
         if (empty($data['rows'][0]['meta'])) {
             do_action(
@@ -733,7 +712,7 @@ class Orders
         if (!empty($phone)) {
 
             $phone = self::phone_prepare($phone);
-            $data_agents      = request('entity/counterparty?search=' . $phone);
+            $data_agents      = OrderSender::call('entity/counterparty?search=' . $phone);
             if (isset($data_agents['rows'][0]['phone'])) {
                 $agent_meta = $data_agents['rows'][0];
             }
@@ -778,8 +757,7 @@ class Orders
             "email"         => $order->get_billing_email()
         );
 
-        $url    = 'entity/counterparty';
-        $result = request($url, $data, 'POST');
+        $result = OrderSender::create('counterparty', $order, $data);
 
         if (empty($result["meta"])) {
             return $data_order;
@@ -824,7 +802,7 @@ class Orders
 
         if (!empty($data['email'])) {
             $url_search_agent = 'entity/counterparty?filter=email=' . $data['email'];
-            $data_agents      = request($url_search_agent);
+            $data_agents      = OrderSender::call($url_search_agent);
             if (isset($data_agents['rows'][0]['email'])) {
                 $agent_meta = $data_agents['rows'][0];
             }
@@ -1300,52 +1278,6 @@ class Orders
             checked(1, get_option($option), false),
             $desc
         );
-    }
-
-    /**
-     * add_controle_for_sync
-     *
-     * issue https://github.com/wpcraft-ru/wooms/issues/316
-     */
-    public static function add_controle_for_sync()
-    {
-        if (self::is_enable()) {
-            return;
-        }
-
-        $post    = get_post();
-
-        $need_update = get_post_meta($post->ID, 'wooms_order_sync', true);
-        echo '<hr/>';
-        printf(
-            '
-            <input id="wooms-order-sync" type="checkbox" name="wooms_order_sync" %s>
-            <label for="wooms-order-sync">%s</label>
-            ',
-            checked($need_update, 1, false),
-            'Синхронизировать'
-        );
-    }
-
-    /**
-     * Meta box in order
-     */
-    public static function display_metabox()
-    {
-        $post    = get_post();
-        $data_id = get_post_meta($post->ID, 'wooms_id', true);
-        if ($data_id) {
-            $meta_data = sprintf('<div>ID заказа в МойСклад: <div><strong>%s</strong></div></div>', $data_id);
-            $meta_data .= sprintf(
-                '<p><a href="https://online.moysklad.ru/app/#customerorder/edit?id=%s" target="_blank">Посмотреть заказ в МойСклад</a></p>',
-                $data_id
-            );
-        } else {
-            $meta_data = 'Заказ не передан в МойСклад';
-        }
-        echo $meta_data;
-
-        do_action('wooms_order_metabox_controls');
     }
 }
 

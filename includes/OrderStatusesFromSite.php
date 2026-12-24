@@ -71,6 +71,8 @@ class OrderStatusesFromSite
             $error_msg = sprintf('Ошибка обновления статуса в МойСклад, не найден статус в МойСклад: %s', $ms_status);
             $order->add_order_note($error_msg);
             do_action('wooms_logger_error', __CLASS__, $error_msg);
+            IntegrationDiagnostics::order_issue($order_id, sprintf(
+                'Заказ уходит в МойСклад без статуса «%s». Поставьте статус в МойСклад вручную и сообщите разработчику.', $ms_status), 'api_order_state_');
             return $data_order;
         }
 
@@ -95,8 +97,16 @@ class OrderStatusesFromSite
         $statuses = get_transient('wooms_order_statuses');
         if (empty($statuses)) {
             $url_statuses = 'entity/customerorder/metadata';
-            $statuses = request($url_statuses);
-            $statuses = $statuses["states"];
+            try {
+                $statuses = OrderSender::call($url_statuses)['states'] ?? [];
+            } catch (OrderSendError $error) {
+                if ($error->getCode()) {
+                    throw $error;
+                }
+            }
+            if (empty($statuses)) {
+                return false;
+            }
             set_transient('wooms_order_statuses', $statuses, 600);
         }
 
