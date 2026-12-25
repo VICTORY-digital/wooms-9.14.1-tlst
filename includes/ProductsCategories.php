@@ -99,12 +99,18 @@ class ProductsCategories {
 			'taxonomy' => 'product_cat',
 			'hide_empty' => false,
 		] );
-		if($categories){
-			foreach($categories as $term){
-				if(in_array($term->term_id, $ids)){
+		if ( $categories ) {
+			// Админка WooCommerce хранит term_id, установщик может записать term_taxonomy_id.
+			$default_category = (int) get_option( 'default_product_cat' );
+			$ids_by_taxonomy  = array_column( $categories, 'term_id', 'term_taxonomy_id' );
+			if ( ! in_array( $default_category, $ids_by_taxonomy ) ) {
+				$default_category = (int) ( $ids_by_taxonomy[ $default_category ] ?? 0 );
+			}
+			foreach ( $categories as $term ) {
+				if ( (int) $term->term_id === $default_category || in_array( $term->term_id, $ids ) ) {
 					continue;
 				}
-				wp_delete_term($term->term_id, 'product_cat');
+				wp_delete_term( $term->term_id, 'product_cat' );
 			}
 		}
 
