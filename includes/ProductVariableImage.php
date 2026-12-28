@@ -15,6 +15,42 @@ class ProductVariableImage
 
     public static $state_key = 'wooms_variation_image_sync_state';
 
+    /** A validated empty collection is enough for our image task, which already ignores empty rows. */
+    public static function needs_metadata_request($variant_data, $href)
+    {
+        $images = $variant_data['images'];
+        $meta = $images['meta'];
+        $limit = $meta['limit'] ?? null;
+        $id = $variant_data['id'] ?? '';
+        if ('variant' !== ($variant_data['meta']['type'] ?? null)
+            || 0 !== ($meta['size'] ?? null) || 'image' !== ($meta['type'] ?? null)
+            || 0 !== ($meta['offset'] ?? null) || !is_int($limit) || $limit <= 0
+            || array_key_exists('rows', $images) || isset($meta['nextHref']) || isset($meta['previousHref'])
+            || !is_string($id) || !wp_is_uuid($id) || request_url($href) !== get_api_url("entity/variant/$id/images")
+            || has_filter('all')) {
+            return true;
+        }
+
+        // A custom callback can add a listener that consumes the API response during the save.
+        $known_callbacks = [
+            [__CLASS__, 'add_image_task'],
+            [ProductVariable::class, 'save_attributes_for_variation'],
+            [ProductStocks::class, 'update_variation'],
+            [SalePrices::class, 'update_product'],
+            __NAMESPACE__ . '\\ProductsPrices\\product_chg_price',
+            'syncTlstGenderProductCategoryAfterVariation',
+        ];
+        global $wp_filter;
+        foreach ($wp_filter['wooms_variation_save']->callbacks ?? [] as $callbacks) {
+            foreach ($callbacks as $callback) {
+                if (!in_array($callback['function'], $known_callbacks, true)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     public static function init()
     {
 

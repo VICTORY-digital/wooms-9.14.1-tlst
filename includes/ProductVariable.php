@@ -139,6 +139,8 @@ class ProductVariable {
 		$run = $state['run'] ?? [];
 		$action_id = IntegrationDiagnostics::current_action_id();
 		$phase = 'request';
+		$timing = null;
+		$outcome = 'complete';
 
 		try {
 			if ( ! self::is_current_run( $run, true ) ) {
@@ -152,6 +154,9 @@ class ProductVariable {
 				];
 			}
 
+			if ( $action_id ) {
+				$timing = new VariationBatchTiming( $action_id, $state );
+			}
 			$url = catalog_url( 'variant', $state['query_arg'] );
 			do_action( 'wooms_logger', __CLASS__, sprintf( 'Вариации. Отправлен запрос: %s', $url ), $state );
 			IntegrationDiagnostics::variation_request( $state );
@@ -162,17 +167,23 @@ class ProductVariable {
 			}
 
 			if ( ! self::is_current_run( $run, true ) ) {
+				$outcome = 'stale';
 				return self::skip_stale_batch();
 			}
 			$phase = 'pagination';
+			$timing?->enter( 'pagination' );
 			$offset = $state['query_arg']['offset'];
 			$failure = [];
 			$rows = CatalogPages::accept( 'variant', $run['run_id'], $state['query_arg'], $data, $failure, $url, ! empty( $state['interruption_attempt'] ), null, $summary );
 			$run['predicate'] = hash( 'sha256', serialize( CatalogPages::predicate( request_url( $url ) ) ) );
 			$received = count( $data['rows'] );
+			if ( $timing ) {
+				$timing->received = $received;
+			}
 			$state['expected'] = $data['meta']['size'];
 			if ( ! $received ) {
 				$phase = 'processing';
+				$timing?->enter( 'finish' );
 				$changed = $summary['changed'] || Products\get_state( 'catalog_changed' );
 				$complete = $state['count'] === $offset && empty( $state['row_failure'] );
 				if ( $action_id && ! empty( $run['session_id'] ) && self::is_current_run( $run, true ) ) {
@@ -208,31 +219,39 @@ class ProductVariable {
 			}
 
 			$phase = 'processing';
+			$timing?->enter( 'processing' );
 			$count_before = $state['count'];
-			$state['count'] += self::process_rows( $rows, $run, $failure ) + ( $summary['shifted'] ?? 0 );
+			$state['count'] += self::process_batch_rows( $rows, $run, $failure, $timing ) + ( $summary['shifted'] ?? 0 );
 			if ( ! self::is_current_run( $run, true ) ) {
+				$outcome = 'stale';
 				return self::skip_stale_batch();
 			}
 			if ( $state['count'] - $count_before < $received ) {
+				$outcome = 'row_failure';
 				$state['row_failure'] = true;
 				IntegrationDiagnostics::variation_failure( $state + $failure, $phase, $action_id );
 			}
 			$state['query_arg']['offset'] += $received;
+			$timing?->enter( 'batch_end' );
 			do_action( 'wooms_variations_batch_end' );
 
 			if ( $action_id && self::is_current_run( $run, true ) ) {
+				$timing?->enter( 'enqueue' );
 				unset( $state['interruption_attempt'], $state['transport_retry'] );
 				$state['page'] = ( $state['page'] ?? 1 ) + 1;
 				self::$transition = [ 'action_id' => $action_id, 'next' => self::schedule_page( time(), $state, $action_id ) ];
 			}
 			return true;
 		} catch ( \Throwable $error ) {
+			$outcome = 'failed';
 			if ( 'pagination' === $phase || ( ! empty( $state['row_failure'] ) && 0 === ( $received ?? null ) ) ) {
 				ImportRecovery::page_failed( self::$walker_hook_name, IntegrationDiagnostics::page_retry_after() );
 			}
 			$state['reason'] = IntegrationDiagnostics::catalog_reason( $error, $state['reason'] ?? null );
 			IntegrationDiagnostics::variation_failure( $state, $phase, $action_id );
 			throw new \RuntimeException( 'WooMS variation import failed: ' . $phase, 0, $error );
+		} finally {
+			$timing?->finish( $outcome );
 		}
 	}
 
@@ -245,6 +264,10 @@ class ProductVariable {
 	}
 
 	public static function process_rows( $rows, $run = null, &$failure = [] ) {
+		return self::process_batch_rows( $rows, $run, $failure, null );
+	}
+
+	private static function process_batch_rows( $rows, $run, &$failure, ?VariationBatchTiming $timing ) {
 		$links = self::batch_links( $rows );
 		$count = 0;
 		$saved = $updates = $options = [];
@@ -288,11 +311,14 @@ class ProductVariable {
 		foreach ( $updates as [ $row, $id, $product_id, $variation_id ] ) {
 			try {
 				$attributes = isset( $options[ $product_id ] ) ? array_merge( ...$options[ $product_id ] ) : null;
-				$result = self::update_variation( $row, $run, $product_id, $variation_id, $batch ? ( $attributes ?? false ) : null );
+				$result = self::write_variation( $row, $run, $product_id, $variation_id, $batch ? ( $attributes ?? false ) : null, $timing );
 				unset( $options[ $product_id ] );
 				if ( $result ) {
 					$saved[ $result[1] ] = $id;
 					++$count;
+					if ( $timing ) {
+						++$timing->saved_unverified;
+					}
 				}
 			} catch ( \Throwable $error ) {
 				if ( null !== $run && ! self::is_current_run( $run, true ) ) {
@@ -562,6 +588,10 @@ class ProductVariable {
 	 * Installation of variations for variable product
 	 */
 	public static function update_variation( $row, $run = null, $product_id = null, $variation_id = null, $attributes = null ) {
+		return self::write_variation( $row, $run, $product_id, $variation_id, $attributes, null );
+	}
+
+	private static function write_variation( $row, $run, $product_id, $variation_id, $attributes, ?VariationBatchTiming $timing ) {
 		if ( empty( $row ) ) {
 			throw new \Error('$row empty');
 		}
@@ -608,7 +638,18 @@ class ProductVariable {
 			throw new \RuntimeException( 'Cannot create WooMS variation.' );
 		}
 		$image_href = $row['images']['meta']['href'] ?? '';
-		$image = $image_href ? request( $image_href ) : null;
+		$image = null;
+		if ( $image_href && ! ProductVariableImage::needs_metadata_request( $row, $image_href ) ) {
+			// A listener added during the save receives the empty collection as seen on this page.
+			$image = $row['images'] + [ 'rows' => [] ];
+		} elseif ( $image_href ) {
+			$timing?->enter( 'image_request' );
+			try {
+				$image = request( $image_href );
+			} finally {
+				$timing?->enter( 'processing' );
+			}
+		}
 		$variation = self::with_variation_lock( $row['id'], static function () use ( $variation_id, $row, $run, $product_id, $image ) {
 			global $wpdb;
 			// A single fresh snapshot for WP stock properties and WC's ID-based custom metadata.
