@@ -523,6 +523,26 @@ final class IntegrationDiagnostics
         return $safe;
     }
 
+    private static function webhook_response_timing_context(array $context): array
+    {
+        if ('http_response' !== ($context['phase'] ?? '') || true !== ($context['slow'] ?? false)
+            || !is_array($context['timing_ms'] ?? null)) {
+            return array();
+        }
+        $timing = array();
+        foreach (array(
+            'before_permission', 'permission', 'payload_validation', 'initial_replay_check', 'claim',
+            'after_claim_before_receive', 'receive_log', 'order_lookup', 'enqueue', 'acknowledge', 'release',
+            'after_callback_until_response', 'other_before_response',
+        ) as $stage) {
+            $ms = $context['timing_ms'][$stage] ?? null;
+            if ((is_int($ms) || is_float($ms)) && is_finite($ms) && $ms >= 0) {
+                $timing[$stage] = $ms;
+            }
+        }
+        return $timing ? array('timing_ms' => $timing) : array();
+    }
+
     private static function report($code, $message, array $context, $level = 'error', $notify = true)
     {
         if (self::$reporting) { return; }
@@ -562,10 +582,11 @@ final class IntegrationDiagnostics
                 'occurred_at' => gmdate('c'), 'context' => self::safe_context($context), 'log_source' => self::LOG_SOURCE,
                 'log_url' => add_query_arg(array('page' => 'wc-status', 'tab' => 'logs', 'source' => self::LOG_SOURCE), admin_url('admin.php')));
             if (self::$current_action_id && !isset($issue['context']['action_id'])) { $issue['context']['action_id'] = self::$current_action_id; }
+            $log_context = $issue['context'] + self::webhook_response_timing_context($context);
             try {
-                wc_get_logger()->log($level, $message, array('source' => self::LOG_SOURCE, 'event_id' => $issue['event_id'], 'code' => $code) + $issue['context']);
+                wc_get_logger()->log($level, $message, array('source' => self::LOG_SOURCE, 'event_id' => $issue['event_id'], 'code' => $code) + $log_context);
             } catch (\Throwable $exception) {
-                self::fallback_log(wp_json_encode($issue));
+                self::fallback_log(wp_json_encode(array_replace($issue, array('context' => $log_context))));
             }
             if (!$notify) { return; }
             /**

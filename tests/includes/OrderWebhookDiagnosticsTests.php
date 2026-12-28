@@ -54,6 +54,7 @@ it('records an accepted webhook response without changing it', function (int $st
     expect($record['context']['http_status'])->toBe($status);
     expect($record['context']['provider_acceptable_status'])->toBeTrue();
     expect($record['context']['slow'])->toBeFalse();
+    expect($record['context'])->not->toHaveKey('timing_ms');
     expect($record['context']['php_duration_ms'] >= 90)->toBeTrue();
     expect($record['context']['events_count'])->toBe(1);
     expect($record['context']['timing_source'])->toBe('php_request_start');
@@ -140,3 +141,147 @@ it('preserves the webhook response if a logging listener throws', function () us
         unlink($path);
     }
 });
+
+it('includes only reached timing stages in slow responses and keeps them scoped to each request', function () use (&$diagnostics): void {
+    $old_enabled = get_option('wooms_enable_webhooks', false);
+    $old_secret = get_option('wooms_webhook_secret', false);
+    $secret = str_repeat('t', 48);
+    $uuid = wp_generate_uuid4();
+    $request = new WP_REST_Request('POST', '/wooms/v1/order-update');
+    $request->set_query_params(array('key' => $secret, 'requestId' => $diagnostics['request_id']));
+    $request->set_body(wp_json_encode(array('events' => array(array(
+        'meta' => array('href' => 'https://api.moysklad.ru/api/remap/1.2/entity/customerorder/' . $uuid),
+    )))));
+    $replay_key = 'wooms_webhook_replay_' . hash('sha256', $diagnostics['request_id']);
+    $rate_key = 'wooms_webhook_rate_' . gmdate('YmdHi');
+    $old_rate = get_transient($rate_key);
+    delete_transient($rate_key);
+    $permission_calls = 0;
+    $slow_first_permission = static function ($value) use (&$permission_calls) {
+        if (1 === ++$permission_calls) {
+            usleep(20000);
+        }
+        return $value;
+    };
+    update_option('wooms_enable_webhooks', 1);
+    update_option('wooms_webhook_secret', $secret, false);
+    add_filter('pre_option_wooms_webhook_secret', $slow_first_permission);
+    try {
+        $_SERVER['REQUEST_TIME_FLOAT'] = microtime(true) - 2;
+        $server = $diagnostics['server'];
+        $response = $server->dispatch($request);
+        expect($response->get_status())->toBe(204);
+        expect(apply_filters('rest_post_dispatch', $response, $server, $request))->toBe($response);
+        $context = $diagnostics['records'][0]['context'];
+        $stages = $context['timing_ms'];
+        expect($stages['before_permission'])->toBeGreaterThanOrEqual(1900);
+        expect($stages['permission'])->toBeGreaterThanOrEqual(15);
+        foreach (array('payload_validation', 'initial_replay_check', 'claim', 'after_claim_before_receive', 'receive_log', 'order_lookup', 'acknowledge', 'release') as $stage) {
+            expect($stages[$stage])->toBeGreaterThanOrEqual(0);
+        }
+        expect($stages)->not->toHaveKey('enqueue');
+        expect(wp_json_encode($stages))->not->toContain($secret, $uuid, $diagnostics['request_id']);
+
+        $replay = clone $request;
+        $_SERVER['REQUEST_TIME_FLOAT'] = microtime(true) - 2;
+        $response = $server->dispatch($replay);
+        expect($response->get_status())->toBe(204);
+        apply_filters('rest_post_dispatch', $response, $server, $replay);
+        expect(array_keys($diagnostics['records'][1]['context']['timing_ms']))->toEqualCanonicalizing(array(
+            'before_permission', 'permission', 'payload_validation', 'initial_replay_check',
+            'after_callback_until_response', 'other_before_response',
+        ));
+
+        $rejected = clone $request;
+        $rejected->set_query_params(array('key' => 'bad', 'requestId' => $diagnostics['request_id']));
+        $response = $server->dispatch($rejected);
+        expect($response->get_status())->toBe(401);
+        apply_filters('rest_post_dispatch', $response, $server, $rejected);
+        expect(array_keys($diagnostics['records'][2]['context']['timing_ms']))->toEqualCanonicalizing(array(
+            'before_permission', 'permission',
+            'after_callback_until_response', 'other_before_response',
+        ));
+
+        $fast = clone $request;
+        $_SERVER['REQUEST_TIME_FLOAT'] = microtime(true);
+        $response = $server->dispatch($fast);
+        expect($response->get_status())->toBe(204);
+        apply_filters('rest_post_dispatch', $response, $server, $fast);
+        expect($diagnostics['records'][3]['context'])->not->toHaveKey('timing_ms');
+        expect($diagnostics['http'])->toBe(0);
+    } finally {
+        remove_filter('pre_option_wooms_webhook_secret', $slow_first_permission);
+        delete_transient($replay_key);
+        false === $old_rate ? delete_transient($rate_key) : set_transient($rate_key, $old_rate, 2 * MINUTE_IN_SECONDS);
+        false === $old_enabled ? delete_option('wooms_enable_webhooks') : update_option('wooms_enable_webhooks', $old_enabled);
+        false === $old_secret ? delete_option('wooms_webhook_secret') : update_option('wooms_webhook_secret', $old_secret);
+    }
+});
+
+it('records time after acquiring a lease even when processing stops before receipt', function (int $status) use (&$diagnostics): void {
+    $request = new WP_REST_Request('POST', '/wooms/v1/order-update');
+    $secret = str_repeat('t', 48);
+    $request->set_query_params(array('key' => $secret, 'requestId' => $diagnostics['request_id']));
+    $request->set_body(wp_json_encode(array('events' => array(array(
+        'meta' => array('href' => 'https://api.moysklad.ru/api/remap/1.2/entity/customerorder/' . wp_generate_uuid4()),
+    )))));
+    $replay_key = 'pre_transient_wooms_webhook_replay_' . hash('sha256', $diagnostics['request_id']);
+    $rate_key = 'pre_transient_wooms_webhook_rate_' . gmdate('YmdHi');
+    $next_rate_key = 'pre_transient_wooms_webhook_rate_' . gmdate('YmdHi', time() + MINUTE_IN_SECONDS);
+    $enabled_checks = 0;
+    $replay_checks = 0;
+    $secret_option = static fn () => $secret;
+    $enable_option = static function () use ($status, &$enabled_checks) {
+        $enabled_checks++;
+        if (503 === $status && 2 === $enabled_checks) {
+            usleep(20000);
+            return 0;
+        }
+        // The extra check for the Allow header happens after the endpoint returns.
+        if (3 === $enabled_checks) {
+            usleep(20000);
+        }
+        return 1;
+    };
+    $transient_replay = static function () use ($status, &$replay_checks) {
+        if (204 === $status && 2 === ++$replay_checks) {
+            usleep(20000);
+            return 'processed';
+        }
+        return false;
+    };
+    $transient_rate = static function () {
+        usleep(20000);
+        return 120;
+    };
+    add_filter('pre_option_wooms_webhook_secret', $secret_option);
+    add_filter('pre_option_wooms_enable_webhooks', $enable_option);
+    add_filter($replay_key, $transient_replay);
+    add_filter($rate_key, $transient_rate);
+    add_filter($next_rate_key, $transient_rate);
+    try {
+        $_SERVER['REQUEST_TIME_FLOAT'] = microtime(true) - 2;
+        $server = $diagnostics['server'];
+        $response = $server->dispatch($request);
+        expect($response->get_status())->toBe($status);
+        apply_filters('rest_post_dispatch', $response, $server, $request);
+        $context = $diagnostics['records'][0]['context'];
+        $stages = $context['timing_ms'];
+        expect($stages['after_claim_before_receive'])->toBeGreaterThanOrEqual(15);
+        expect($stages['release'])->toBeGreaterThanOrEqual(0);
+        expect($stages['after_callback_until_response'])->toBeGreaterThanOrEqual(0);
+        if (204 !== $status) {
+            expect($stages['after_callback_until_response'])->toBeGreaterThanOrEqual(15);
+        }
+        expect($stages['other_before_response'])->toBeGreaterThanOrEqual(0);
+        expect(array_sum($stages))->toEqualWithDelta($context['php_duration_ms'], 0.1);
+        expect($stages)->not->toHaveKeys(array('receive_log', 'order_lookup', 'enqueue', 'acknowledge'));
+        expect($diagnostics['http'])->toBe(0);
+    } finally {
+        remove_filter('pre_option_wooms_webhook_secret', $secret_option);
+        remove_filter('pre_option_wooms_enable_webhooks', $enable_option);
+        remove_filter($replay_key, $transient_replay);
+        remove_filter($rate_key, $transient_rate);
+        remove_filter($next_rate_key, $transient_rate);
+    }
+})->with(array(204, 503, 429));

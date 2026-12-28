@@ -24,6 +24,7 @@ class OrderUpdateFromMoySklad
     // Leave room below the Action Scheduler DB store's 8000-byte JSON args limit.
     private const WEBHOOK_BATCH_ARGS_BUDGET = 7000;
     private static $webhook_started_at;
+    private static ?\WeakMap $webhook_timings = null;
     private const WEBHOOK_RESPONSE_LIMIT_MS = 1500;
 
     /**
@@ -1042,6 +1043,7 @@ class OrderUpdateFromMoySklad
         $php_start = $_SERVER['REQUEST_TIME_FLOAT'] ?? null;
         $has_php_start = is_numeric($php_start) && is_finite((float) $php_start) && $php_start > 0;
         $started = $has_php_start ? (float) $php_start : self::$webhook_started_at;
+        $observed_at = hrtime(true);
         $elapsed = round(max(0, (microtime(true) - $started) * 1000), 2);
         $status = $response->get_status();
         $success = in_array($status, array(200, 204), true);
@@ -1063,6 +1065,19 @@ class OrderUpdateFromMoySklad
             'provider_acceptable_status' => $success,
             'slow' => $elapsed >= self::WEBHOOK_RESPONSE_LIMIT_MS,
         );
+        $timing = self::$webhook_timings[$request] ?? null;
+        if ($timing) {
+            unset(self::$webhook_timings[$request]);
+            if ($context['slow']) {
+                $stages = (array) $timing;
+                $stages['before_permission'] = max(0, ($stages['permission_started_at'] - $started) * 1000);
+                $last_callback_finished = $stages['handler_finished_at'] ?? $stages['permission_finished_at'];
+                $stages['after_callback_until_response'] = ($observed_at - $last_callback_finished) / 1e6;
+                unset($stages['permission_started_at'], $stages['permission_finished_at'], $stages['handler_finished_at']);
+                $stages['other_before_response'] = max(0, $elapsed - array_sum($stages));
+                $context['timing_ms'] = array_map(static fn ($ms) => round($ms, 2), $stages);
+            }
+        }
         try {
             do_action(
                 $success && !$context['slow'] ? 'wooms_logger' : 'wooms_logger_error',
@@ -1099,6 +1114,24 @@ class OrderUpdateFromMoySklad
      * @return true|\WP_Error
      */
     public static function authorize_webhook($request)
+    {
+        self::$webhook_timings ??= new \WeakMap();
+        // WordPress may check permissions again when preparing the Allow header.
+        if (isset(self::$webhook_timings[$request])) {
+            return self::check_webhook_permission($request);
+        }
+        $timing = (object) array('permission_started_at' => microtime(true));
+        self::$webhook_timings[$request] = $timing;
+        $started = hrtime(true);
+        try {
+            return self::check_webhook_permission($request);
+        } finally {
+            $timing->permission_finished_at = hrtime(true);
+            $timing->permission = ($timing->permission_finished_at - $started) / 1e6;
+        }
+    }
+
+    private static function check_webhook_permission($request)
     {
         $params = $request->get_query_params();
         $key = is_string($params['key'] ?? null) ? $params['key'] : '';
@@ -1265,32 +1298,52 @@ class OrderUpdateFromMoySklad
      */
     public static function get_data_order_from_moysklad($data_request)
     {
+        $timing = self::$webhook_timings[$data_request] ?? new \stdClass();
+        try {
+            return self::receive_webhook($data_request, $timing);
+        } finally {
+            $timing->handler_finished_at = hrtime(true);
+        }
+    }
+
+    private static function receive_webhook($data_request, \stdClass $timing)
+    {
+        $started = hrtime(true);
         $request_id = self::get_webhook_request_id($data_request);
         $data = json_decode($data_request->get_body(), true);
         $events = is_array($data) ? ($data['events'] ?? null) : null;
         if (!is_array($events) || empty($events) || array_keys($events) !== range(0, count($events) - 1)) {
+            $timing->payload_validation = (hrtime(true) - $started) / 1e6;
             return new \WP_REST_Response(array('error' => 'Invalid webhook payload'), 400);
         }
         $order_uuids = array();
         foreach ($events as $event) {
             $path = MoySkladApiUrl::get_customer_order_path($event['meta']['href'] ?? null);
             if (false === $path) {
+                $timing->payload_validation = (hrtime(true) - $started) / 1e6;
                 do_action('wooms_logger_error', __CLASS__, 'Отклонен webhook с небезопасным адресом заказа МойСклад');
                 return new \WP_REST_Response(array('error' => 'Invalid webhook payload'), 400);
             }
             $order_uuids[] = basename($path);
         }
         $order_uuids = array_values(array_unique($order_uuids));
-        if (self::is_webhook_processed($request_id)) {
+        $timing->payload_validation = (hrtime(true) - $started) / 1e6;
+        $started = hrtime(true);
+        $processed = self::is_webhook_processed($request_id);
+        $timing->initial_replay_check = (hrtime(true) - $started) / 1e6;
+        if ($processed) {
             return new \WP_REST_Response(null, 204);
         }
+        $started = hrtime(true);
         $lock = OrderWebhookLock::acquire('request:' . $request_id);
+        $timing->claim = (hrtime(true) - $started) / 1e6;
         if (is_wp_error($lock)) {
             do_action('wooms_logger_error', __CLASS__, 'Веб-хук временно не принят в обработку', array(
                 'phase' => 'claim', 'request_id' => $request_id, 'error_code' => $lock->get_error_code(),
             ));
             return new \WP_REST_Response(array('error' => $lock->get_error_message()), $lock->get_error_data()['status']);
         }
+        $after_claim_started = hrtime(true);
         try {
             // A competing owner may have completed between our first read and acquisition.
             if (self::is_webhook_processed($request_id)) {
@@ -1305,33 +1358,45 @@ class OrderUpdateFromMoySklad
                 return new \WP_REST_Response(array('error' => 'Webhook rate limit exceeded'), 429);
             }
             set_transient($rate_key, $request_count + 1, 2 * MINUTE_IN_SECONDS);
+            $timing->after_claim_before_receive = (hrtime(true) - $after_claim_started) / 1e6;
+            $started = hrtime(true);
             do_action('wooms_logger', __CLASS__, sprintf('Прилетел веб-хук %s', $request_id), $data);
+            $timing->receive_log = (hrtime(true) - $started) / 1e6;
             self::require_webhook_lock($lock);
-            $response = self::handle_webhook_orders($order_uuids, $request_id);
+            $response = self::handle_webhook_orders($order_uuids, $request_id, $timing);
             if (in_array($response->get_status(), array(200, 204), true)) {
+                $started = hrtime(true);
                 self::mark_webhook_processed($data_request, $lock);
+                $timing->acknowledge = (hrtime(true) - $started) / 1e6;
             }
             return $response;
         } catch (\Throwable $exception) {
+            $timing->after_claim_before_receive ??= (hrtime(true) - $after_claim_started) / 1e6;
             do_action('wooms_logger_error', __CLASS__, 'Ошибка приёма веб-хука МойСклад', array(
                 'phase' => 'receive', 'request_id' => $request_id, 'error' => $exception->getMessage(),
             ));
             return new \WP_REST_Response(array('error' => 'Webhook could not be accepted'), 503);
         } finally {
+            $started = hrtime(true);
+            $timing->after_claim_before_receive ??= ($started - $after_claim_started) / 1e6;
             self::release_webhook_lock($lock, array('request_id' => $request_id));
+            $timing->release = (hrtime(true) - $started) / 1e6;
         }
     }
 
-    private static function handle_webhook_orders(array $order_uuids, $request_id)
+    private static function handle_webhook_orders(array $order_uuids, $request_id, \stdClass $timing)
     {
         if (count($order_uuids) > 1) {
             return self::enqueue_webhook_request(
                 self::$hook_dispatch_webhook_batch,
-                self::get_webhook_batch_args($request_id, $order_uuids)
+                self::get_webhook_batch_args($request_id, $order_uuids),
+                $timing
             );
         }
         $order_uuid = $order_uuids[0];
+        $started = hrtime(true);
         $order_id = self::find_webhook_order_id($order_uuid);
+        $timing->order_lookup = (hrtime(true) - $started) / 1e6;
         if (!$order_id) {
             do_action('wooms_logger', __CLASS__, sprintf('Веб-хук %s пропущен: заказ МойСклад %s не связан с заказом сайта', $request_id, $order_uuid));
             return new \WP_REST_Response(null, 204);
@@ -1343,13 +1408,15 @@ class OrderUpdateFromMoySklad
         }
         return self::enqueue_webhook_request(
             self::$hook_process_webhook,
-            array(self::get_webhook_order_args($order_id, $order_uuid, $request_id))
+            array(self::get_webhook_order_args($order_id, $order_uuid, $request_id)),
+            $timing
         );
     }
 
     /** Acknowledge a notification only after all of its initial actions were persisted. */
-    private static function enqueue_webhook_request($hook, array $action_args)
+    private static function enqueue_webhook_request($hook, array $action_args, \stdClass $timing)
     {
+        $started = hrtime(true);
         $action_ids = array();
         $args = $action_args[0];
         $request_id = $args['request_id'];
@@ -1358,6 +1425,7 @@ class OrderUpdateFromMoySklad
                 $action_ids[] = self::enqueue_webhook_action($hook, $args);
             }
         } catch (\Throwable $exception) {
+            $timing->enqueue = (hrtime(true) - $started) / 1e6;
             do_action(
                 'wooms_logger_error',
                 __CLASS__,
@@ -1366,6 +1434,7 @@ class OrderUpdateFromMoySklad
             );
             return new \WP_REST_Response(array('error' => 'Webhook could not be queued'), 503);
         }
+        $timing->enqueue = (hrtime(true) - $started) / 1e6;
 
         do_action(
             'wooms_logger',

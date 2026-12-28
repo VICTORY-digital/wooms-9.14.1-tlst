@@ -203,3 +203,33 @@ it('retains safe diagnostics and delivers the hook when the WooCommerce logger f
         unlink($path);
     }
 });
+
+it('writes only safe slow response timings to the integration journal', function (int $status, bool $slow, string $code) use (&$incidents): void {
+    do_action('wooms_logger_error', OrderUpdateFromMoySklad::class, 'private response title', array(
+        'phase' => 'http_response', 'http_status' => $status, 'php_duration_ms' => $slow ? 2000 : 20,
+        'request_id' => 'request-id-123', 'slow' => $slow,
+        'timing_ms' => array(
+            'before_permission' => 28, 'permission' => 1.25, 'after_callback_until_response' => 7.5,
+            'other_before_response' => 0, 'enqueue' => NAN, 'order_lookup' => INF, 'claim' => -5,
+            'release' => '123', 'receive_log' => array('private-account@example.test'), 'hidden_stage' => 4,
+        ),
+    ));
+    expect(array_column($incidents['issues'], 'code'))->toBe(array($code));
+    expect(count($incidents['logger']->records))->toBe(1);
+    $record = $incidents['logger']->records[0]['context'];
+    expect($record['source'])->toBe('wooms-integration');
+    expect($record['event_id'])->toBe($incidents['issues'][0]['event_id']);
+    expect($record['request_id'])->toBe('request-id-123');
+    expect($incidents['issues'][0]['context'])->not->toHaveKey('timing_ms');
+    if ($slow) {
+        expect($record['timing_ms'])->toBe(array(
+            'before_permission' => 28, 'permission' => 1.25, 'after_callback_until_response' => 7.5, 'other_before_response' => 0,
+        ));
+    } else {
+        expect($record)->not->toHaveKey('timing_ms');
+    }
+})->with(array(
+    array(204, true, 'webhook_response_slow'),
+    array(503, true, 'webhook_response_failed'),
+    array(503, false, 'webhook_response_failed'),
+));
